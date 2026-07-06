@@ -1,0 +1,104 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vpipe"
+version = "0.1.0"
+description = "AI media processing platform — foundation (increment 0 + 1)"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "Proprietary" }
+dependencies = [
+    "sqlalchemy[asyncio]>=2.0.36,<2.1",
+    "alembic>=1.14",
+    "pydantic>=2.9,<3",
+    "pydantic-settings>=2.6",
+    "asyncpg>=0.30",
+    "aiosqlite>=0.20",
+    "redis>=5",
+    "minio>=7",
+    "structlog>=24",
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "typer>=0.12",
+    "pyyaml>=6",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+    "httpx>=0.27",
+    "import-linter>=2.7",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+vpipe = "vpipe.interfaces.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vpipe"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra"
+
+[tool.importlinter]
+root_packages = ["vpipe"]
+
+[[tool.importlinter.contracts]]
+name = "core is domain-agnostic (imports no outer ring)"
+type = "forbidden"
+source_modules = ["vpipe.core"]
+forbidden_modules = [
+    "vpipe.contexts",
+    "vpipe.workers",
+    "vpipe.plugins",
+    "vpipe.composition",
+    "vpipe.interfaces",
+    "vpipe.persistence",
+    "vpipe.eventbus",
+]
+
+[[tool.importlinter.contracts]]
+name = "bounded contexts are mutually independent"
+type = "independence"
+modules = [
+    "vpipe.contexts.tenants",
+    "vpipe.contexts.movies",
+    "vpipe.contexts.clips",
+    "vpipe.contexts.channels",
+    "vpipe.contexts.publishing",
+    "vpipe.contexts.compliance",
+    "vpipe.contexts.analytics",
+]
+
+[[tool.importlinter.contracts]]
+name = "realistic adapters are named only by the composition root"
+type = "forbidden"
+# Only DIRECT imports are forbidden: business/interface layers must never name a
+# realistic adapter themselves. Reaching one transitively via vpipe.composition
+# (which is allowed to import every adapter) is the intended wiring path.
+allow_indirect_imports = "true"
+source_modules = [
+    "vpipe.core",
+    "vpipe.contexts",
+    "vpipe.workers",
+    "vpipe.interfaces",
+]
+forbidden_modules = [
+    "vpipe.eventbus.redis_streams",
+    "vpipe.plugins.storage_minio",
+    "vpipe.persistence.task_store_postgres",
+]

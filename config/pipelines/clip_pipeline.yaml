@@ -1,0 +1,17 @@
+# Data-driven pipeline: proves "a new pipeline is pure config".
+name: clip_pipeline
+trigger_event: movie.added
+stages:
+  - name: scan
+    worker: library_scanner
+    on_event: movie.scanned
+    fan_out: false
+  - name: analyze
+    worker: movie_analysis
+    on_event: movie.analyzed
+    fan_out: false
+  - name: discover
+    worker: clip_discovery
+    on_event: clip.discovered
+    fan_out: false
+    join_count_from: candidate_spans

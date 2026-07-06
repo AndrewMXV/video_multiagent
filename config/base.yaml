@@ -1,0 +1,14 @@
+# Baseline knobs; every profile inherits and overrides these.
+profile: base
+database:
+  dsn: "sqlite+aiosqlite:///./local.db"
+event_bus:
+  backend: memory
+task_queue:
+  backend: sqlite
+workflow_backend: state_machine
+storage:
+  provider: local_fs
+  root: ./storage
+  bucket: vpipe
+  secure: false

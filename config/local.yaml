@@ -1,0 +1,13 @@
+# APP_PROFILE=local — no Docker: sqlite + in-memory bus + local-FS.
+profile: local
+database:
+  dsn: "sqlite+aiosqlite:///./local.db"
+event_bus:
+  backend: memory
+task_queue:
+  backend: sqlite
+workflow_backend: state_machine
+storage:
+  provider: local_fs
+  root: ./storage/local
+  bucket: vpipe

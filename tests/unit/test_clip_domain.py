@@ -1,0 +1,94 @@
+"""Unit tests for the clips domain: TimeRange + Clip invariants and discovery."""
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+import pytest
+
+from vpipe.contexts.clips.domain import Clip, ClipStatus, TimeRange
+from vpipe.core.errors import InvariantViolation
+from vpipe.core.ids import new_clip_id, new_movie_id, new_tenant_id
+
+
+@pytest.fixture(autouse=True)
+def _reset_correlation():
+    """Isolate the run correlation per test so threading assertions are deterministic."""
+    from vpipe.core import context as ctx
+
+    token = ctx._correlation.set(None)
+    try:
+        yield
+    finally:
+        ctx._correlation.reset(token)
+
+
+def test_timerange_rejects_zero_length() -> None:
+    with pytest.raises(InvariantViolation):
+        TimeRange(5.0, 5.0)
+
+
+def test_timerange_rejects_reversed() -> None:
+    with pytest.raises(InvariantViolation):
+        TimeRange(9.0, 3.0)
+
+
+def test_timerange_rejects_negative_start() -> None:
+    with pytest.raises(InvariantViolation):
+        TimeRange(-1.0, 3.0)
+
+
+def test_timerange_duration_is_span() -> None:
+    assert TimeRange(10.0, 25.0).duration == 15.0
+
+
+def test_clip_duration_must_match_span() -> None:
+    now = datetime.now(UTC)
+    with pytest.raises(InvariantViolation):
+        Clip(
+            id=new_clip_id(),
+            tenant_id=new_tenant_id(),
+            movie_id=new_movie_id(),
+            start_time=0.0,
+            end_time=10.0,
+            duration=5.0,
+            created_at=now,
+            updated_at=now,
+        )
+
+
+def test_clip_viral_score_out_of_range() -> None:
+    with pytest.raises(InvariantViolation):
+        Clip.discover(new_tenant_id(), new_movie_id(), TimeRange(0.0, 10.0), viral_score=1.5)
+
+
+def test_discover_records_event_and_sets_fields() -> None:
+    tenant = new_tenant_id()
+    movie = new_movie_id()
+    clip = Clip.discover(tenant, movie, TimeRange(10.0, 25.0), viral_score=0.8, emotion="joy")
+
+    assert clip.status is ClipStatus.DISCOVERED
+    assert clip.duration == 15.0
+    assert clip.viral_score == 0.8
+
+    events = clip.pull_events()
+    assert len(events) == 1
+    event, meta = events[0]
+    assert event.event_type == "clip.discovered"
+    assert event.clip_id == clip.id
+    assert event.movie_id == movie
+    assert event.start_time == 10.0 and event.end_time == 25.0
+    assert meta.tenant_id == tenant
+    assert meta.aggregate_id == clip.id
+    # events drained exactly once
+    assert clip.pull_events() == []
+
+
+def test_discovered_clips_share_one_correlation_id() -> None:
+    # D3: make_meta threads one correlation across every clip discovered on the run.
+    tenant = new_tenant_id()
+    movie = new_movie_id()
+    first = Clip.discover(tenant, movie, TimeRange(10.0, 25.0))
+    second = Clip.discover(tenant, movie, TimeRange(60.0, 78.0))
+    m1 = first.pull_events()[0][1]
+    m2 = second.pull_events()[0][1]
+    assert m1.correlation_id == m2.correlation_id

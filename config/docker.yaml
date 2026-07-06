@@ -1,0 +1,20 @@
+# APP_PROFILE=docker — realistic path: postgres + redis + minio.
+# FLAT storage.* + event_bus.url so the values populate StorageSettings /
+# EventBusSettings directly (do NOT nest under storage.minio).
+profile: docker
+database:
+  dsn: "postgresql+asyncpg://vpipe:vpipe@localhost:5432/vpipe"
+event_bus:
+  backend: redis
+  url: "redis://localhost:6379/0"
+task_queue:
+  backend: postgres
+workflow_backend: state_machine
+storage:
+  provider: minio
+  endpoint: "localhost:9000"
+  access_key: minioadmin
+  secret_key: minioadmin
+  bucket: vpipe
+  secure: false
+  region: us-east-1

@@ -1,0 +1,237 @@
+"""Unit tests for the config-driven pipeline reducer (no infra)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from vpipe.core.pipeline import (
+    PipelineConfig,
+    PipelineStage,
+    build_reducer,
+    load_pipeline,
+)
+from vpipe.core.ports.workflow import Complete, DispatchTask
+
+TENANT = "11111111-1111-1111-1111-111111111111"
+
+
+def _linear_config() -> PipelineConfig:
+    return PipelineConfig(
+        name="clip_pipeline",
+        trigger_event="movie.added",
+        stages=[
+            PipelineStage(
+                name="scan", worker="library_scanner", on_event="movie.scanned"
+            ),
+            PipelineStage(
+                name="analyze", worker="movie_analysis", on_event="movie.analyzed"
+            ),
+            PipelineStage(
+                name="discover", worker="clip_discovery", on_event="clip.discovered"
+            ),
+        ],
+    )
+
+
+def _state() -> dict:
+    return {
+        "tenant_id": TENANT,
+        "entity_type": "movie",
+        "entity_id": "abc",
+        "workflow_id": "movie:abc",
+    }
+
+
+def test_trigger_dispatches_first_stage() -> None:
+    reduce = build_reducer(_linear_config())
+    state = _state()
+    cmds = reduce(state, "movie.added", {"movie_id": "abc"})
+    assert len(cmds) == 1
+    assert isinstance(cmds[0], DispatchTask)
+    assert cmds[0].spec.worker == "library_scanner"
+    assert cmds[0].spec.entity_id == "abc"
+    assert str(cmds[0].spec.tenant_id) == TENANT
+    assert state["current_stage_index"] == 0
+
+
+def test_stage_event_advances_to_next() -> None:
+    reduce = build_reducer(_linear_config())
+    state = _state()
+    reduce(state, "movie.added", {"movie_id": "abc"})
+    cmds = reduce(state, "movie.scanned", {"movie_id": "abc", "duration": 120.0})
+    assert len(cmds) == 1
+    assert isinstance(cmds[0], DispatchTask)
+    assert cmds[0].spec.worker == "movie_analysis"
+    assert state["current_stage_index"] == 1
+
+
+def test_last_stage_event_completes() -> None:
+    reduce = build_reducer(_linear_config())
+    state = _state()
+    reduce(state, "movie.added", {})
+    reduce(state, "movie.scanned", {})
+    reduce(state, "movie.analyzed", {})
+    cmds = reduce(state, "clip.discovered", {"clip_id": "c1"})
+    assert len(cmds) == 1
+    assert isinstance(cmds[0], Complete)
+    assert cmds[0].result == {"clip_id": "c1"}
+
+
+def test_unknown_event_returns_empty() -> None:
+    reduce = build_reducer(_linear_config())
+    # before the trigger has fired
+    assert reduce(_state(), "some.noise", {}) == []
+    # after the pipeline has started
+    state = _state()
+    reduce(state, "movie.added", {})
+    assert reduce(state, "some.random.event", {}) == []
+
+
+def _fanout_config() -> PipelineConfig:
+    return PipelineConfig(
+        name="fanout_pipeline",
+        trigger_event="movie.analyzed",
+        stages=[
+            PipelineStage(
+                name="discover",
+                worker="clip_discovery",
+                on_event="clip.discovered",
+                fan_out=True,
+            ),
+            PipelineStage(
+                name="publish", worker="publisher", on_event="clip.published"
+            ),
+        ],
+    )
+
+
+def test_fan_out_emits_one_task_per_item() -> None:
+    reduce = build_reducer(_fanout_config())
+    state = _state()
+    spans = [[10.0, 25.0], [60.0, 78.0], [90.0, 120.0]]
+    cmds = reduce(state, "movie.analyzed", {"candidate_spans": spans})
+    assert len(cmds) == len(spans)
+    assert all(isinstance(c, DispatchTask) for c in cmds)
+    assert [c.spec.payload["item"] for c in cmds] == spans
+    assert state["pending"] == len(spans)
+
+
+def test_fan_out_waits_for_all_branches() -> None:
+    reduce = build_reducer(_fanout_config())
+    state = _state()
+    spans = [[10.0, 25.0], [60.0, 78.0]]
+    reduce(state, "movie.analyzed", {"candidate_spans": spans})
+    # First branch completes: still pending, no advance.
+    assert reduce(state, "clip.discovered", {"clip_id": "c1"}) == []
+    assert state["pending"] == 1
+    # Second (last) branch completes: advance to next stage.
+    cmds = reduce(state, "clip.discovered", {"clip_id": "c2"})
+    assert len(cmds) == 1
+    assert isinstance(cmds[0], DispatchTask)
+    assert cmds[0].spec.worker == "publisher"
+
+
+def _join_config() -> PipelineConfig:
+    return PipelineConfig(
+        name="clip_pipeline",
+        trigger_event="movie.added",
+        stages=[
+            PipelineStage(
+                name="scan", worker="library_scanner", on_event="movie.scanned"
+            ),
+            PipelineStage(
+                name="analyze", worker="movie_analysis", on_event="movie.analyzed"
+            ),
+            PipelineStage(
+                name="discover",
+                worker="clip_discovery",
+                on_event="clip.discovered",
+                join_count_from="candidate_spans",
+            ),
+        ],
+    )
+
+
+def test_join_stage_seeds_expected_from_prior_payload() -> None:
+    reduce = build_reducer(_join_config())
+    state = _state()
+    reduce(state, "movie.added", {"movie_id": "abc"})
+    reduce(state, "movie.scanned", {"movie_id": "abc"})
+    # Advancing INTO the join stage reads candidate_spans from movie.analyzed.
+    cmds = reduce(
+        state,
+        "movie.analyzed",
+        {"movie_id": "abc", "candidate_spans": [[10.0, 25.0], [60.0, 78.0]]},
+    )
+    assert len(cmds) == 1
+    assert isinstance(cmds[0], DispatchTask)
+    assert cmds[0].spec.worker == "clip_discovery"
+    assert state["_join_expected"] == 2
+    assert state["_join_ids"] == []
+
+
+def test_join_stays_until_last_clip_then_completes() -> None:
+    reduce = build_reducer(_join_config())
+    state = _state()
+    reduce(state, "movie.added", {"movie_id": "abc"})
+    reduce(state, "movie.scanned", {"movie_id": "abc"})
+    reduce(
+        state,
+        "movie.analyzed",
+        {"movie_id": "abc", "candidate_spans": [[10.0, 25.0], [60.0, 78.0]]},
+    )
+    # N-1 (== 1) clip.discovered: stay in the stage, emit nothing.
+    assert reduce(state, "clip.discovered", {"movie_id": "abc", "clip_id": "c1"}) == []
+    assert state["_join_ids"] == ["c1"]
+    # Nth (== 2) clip.discovered: Complete with all collected clip ids.
+    cmds = reduce(state, "clip.discovered", {"movie_id": "abc", "clip_id": "c2"})
+    assert len(cmds) == 1
+    assert isinstance(cmds[0], Complete)
+    assert cmds[0].result == {"clip_ids": ["c1", "c2"]}
+    assert len(cmds[0].result["clip_ids"]) == 2
+
+
+def test_load_pipeline_parses_yaml(tmp_path: Path) -> None:
+    text = """
+name: clip_pipeline
+trigger_event: movie.added
+stages:
+  - name: scan
+    worker: library_scanner
+    on_event: movie.scanned
+  - name: analyze
+    worker: movie_analysis
+    on_event: movie.analyzed
+  - name: discover
+    worker: clip_discovery
+    on_event: clip.discovered
+    join_count_from: candidate_spans
+"""
+    path = tmp_path / "clip_pipeline.yaml"
+    path.write_text(text, encoding="utf-8")
+
+    config = load_pipeline(path)
+
+    assert config.name == "clip_pipeline"
+    assert config.trigger_event == "movie.added"
+    assert [s.worker for s in config.stages] == [
+        "library_scanner",
+        "movie_analysis",
+        "clip_discovery",
+    ]
+    assert config.stages[2].join_count_from == "candidate_spans"
+    # The loaded config drives the same reducer as hand-built ones.
+    reduce = build_reducer(config)
+    cmds = reduce(
+        {
+            "tenant_id": TENANT,
+            "entity_type": "movie",
+            "entity_id": "abc",
+            "workflow_id": "movie:abc",
+        },
+        "movie.added",
+        {},
+    )
+    assert len(cmds) == 1
+    assert isinstance(cmds[0], DispatchTask)
+    assert cmds[0].spec.worker == "library_scanner"

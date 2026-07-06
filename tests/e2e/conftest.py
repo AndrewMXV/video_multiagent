@@ -1,0 +1,244 @@
+"""In-process e2e driver.
+
+Builds the local-profile AppContainer against a temp SQLite DB + temp storage root,
+creates the schema, seeds the default tenant, wires the workflow engine to the
+in-memory bus, and exposes a `pump()` helper that drives OutboxRelay -> engine ->
+WorkerRunners in a loop until the workflow is terminal and no tasks remain actionable.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import timedelta
+from typing import Any
+
+import pytest_asyncio
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import func, select, update
+
+# Import every ORM module so Base.metadata knows all tables before create_all().
+import vpipe.contexts.clips.infrastructure  # noqa: F401
+import vpipe.contexts.movies.infrastructure  # noqa: F401
+import vpipe.contexts.tenants.infrastructure  # noqa: F401
+import vpipe.persistence.outbox  # noqa: F401
+import vpipe.persistence.task_store  # noqa: F401
+import vpipe.persistence.workflow_store  # noqa: F401
+from vpipe.composition.container import AppContainer, build_container
+from vpipe.composition.workers import build_worker_registry, subscribe_workflow_engine
+from vpipe.contexts.tenants.infrastructure import seed_default_tenant
+from vpipe.core.clock import SystemClock
+from vpipe.core.config import load_settings
+from vpipe.core.ids import MovieId
+from vpipe.core.observability import configure_logging, get_logger
+from vpipe.core.ports.task_queue import TaskStatus
+from vpipe.core.ports.workflow import WorkflowState, WorkflowStatus
+from vpipe.core.runner import RetryPolicy, WorkerRunner
+from vpipe.core.tenancy import TenantContext
+from vpipe.interfaces.api import create_app, get_container
+from vpipe.persistence.base import Base
+from vpipe.persistence.outbox import OutboxRecordORM, OutboxRelay
+from vpipe.persistence.task_store import TaskORM
+
+
+@dataclass
+class Platform:
+    """The built container plus the seeded default tenant."""
+
+    container: AppContainer
+    tenant: Any  # contexts.tenants.domain.Tenant
+
+    @property
+    def tenant_ctx(self) -> TenantContext:
+        return TenantContext(tenant_id=self.tenant.id)
+
+
+@dataclass
+class SliceEnv:
+    """HTTP client + in-process relay/engine/worker driver over one AppContainer."""
+
+    container: AppContainer
+    tenant: Any
+    client: AsyncClient
+    relay: OutboxRelay
+    runners: dict[str, WorkerRunner]
+    clock: SystemClock
+    logger: Any
+    _crash: dict[str, bool] = field(default_factory=lambda: {"fired": False})
+
+    @property
+    def tenant_ctx(self) -> TenantContext:
+        return TenantContext(tenant_id=self.tenant.id)
+
+    @property
+    def headers(self) -> dict[str, str]:
+        return {"X-Tenant-ID": str(self.tenant.id)}
+
+    async def _reclaim_stuck(self) -> None:
+        """Return LEASED tasks to PENDING (models lease-expiry redelivery after a crash)."""
+        async with self.container.session_factory() as session:
+            await session.execute(
+                update(TaskORM)
+                .where(TaskORM.status == TaskStatus.LEASED)
+                .values(
+                    status=TaskStatus.PENDING,
+                    lease_token=None,
+                    lease_expires_at=None,
+                    available_at=self.clock.now(),
+                )
+            )
+            await session.commit()
+
+    async def _pending_count(self) -> int:
+        async with self.container.session_factory() as session:
+            result = await session.execute(
+                select(func.count())
+                .select_from(TaskORM)
+                .where(TaskORM.status.in_([TaskStatus.PENDING, TaskStatus.LEASED]))
+            )
+            return int(result.scalar_one())
+
+    async def pump(self, workflow_id: str, *, max_iterations: int = 30) -> WorkflowState:
+        """Drive relay -> engine (in-proc bus, synchronous) -> each worker runner.
+
+        The in-memory bus delivers published events to `engine.on_event` inline during
+        `relay.run_once()`, so one iteration is: reclaim stuck leases, publish the outbox
+        (advancing the workflow + enqueuing the next task), then let each runner claim +
+        process one task. Stops when the workflow is terminal AND no task is actionable.
+        """
+        engine = self.container.workflow_engine
+        state: WorkflowState | None = None
+        for _ in range(max_iterations):
+            await self._reclaim_stuck()
+            await self.relay.run_once()
+            for runner in self.runners.values():
+                try:
+                    await runner.run_once()
+                except Exception:  # injected crash between commit and ack; keep pumping
+                    self.logger.warning(
+                        "runner_crashed_between_commit_and_ack", exc_info=True
+                    )
+            state = await engine.get_state(workflow_id)
+            if state.status is not WorkflowStatus.RUNNING and await self._pending_count() == 0:
+                return state
+        assert state is not None, "pump ran but workflow was never observable"
+        return state
+
+    async def task_statuses(self) -> list[TaskStatus]:
+        async with self.container.session_factory() as session:
+            result = await session.execute(select(TaskORM.status))
+            return list(result.scalars().all())
+
+    async def get_movie(self, movie_id: str):
+        async with self.container.uow_factory(self.tenant_ctx) as uow:
+            return await uow.movies.get(MovieId(movie_id))
+
+    async def list_clips(self, movie_id: str):
+        async with self.container.uow_factory(self.tenant_ctx) as uow:
+            return await uow.clips.list_for_movie(MovieId(movie_id))
+
+    async def outbox_correlations(self) -> set[str]:
+        """The distinct set of ``meta.correlation_id`` across all outbox rows (D3)."""
+        async with self.container.session_factory() as session:
+            rows = (await session.execute(select(OutboxRecordORM))).scalars().all()
+        return {str(row.meta["correlation_id"]) for row in rows}
+
+    def inject_ack_crash(self, monkeypatch, *, worker: str) -> None:
+        """Make queue.ack raise once for `worker`'s task, before the ack DB write.
+
+        The runner has already committed state+outbox+marker at ack time, so the crash
+        leaves the task LEASED; pump()'s _reclaim_stuck returns it to PENDING and the
+        redelivered attempt takes the processed_tasks dedup path (no duplicate effects).
+        """
+        original = self.container.queue.ack
+        container = self.container
+        crash = self._crash
+
+        async def flaky(task_id, lease_token):
+            if not crash["fired"]:
+                async with container.session_factory() as session:
+                    row = await session.get(TaskORM, task_id)
+                target = row.worker if row is not None else None
+                if target == worker:
+                    crash["fired"] = True
+                    raise RuntimeError(f"injected crash before ack for {worker}")
+            return await original(task_id, lease_token)
+
+        monkeypatch.setattr(container.queue, "ack", flaky)
+
+    def crash_fired(self) -> bool:
+        return self._crash["fired"]
+
+
+@pytest_asyncio.fixture
+async def platform(tmp_path):
+    """Build a local-profile container on an isolated temp DB + storage root."""
+    configure_logging(json=False)
+    db_path = tmp_path / "e2e.db"
+    root = tmp_path / "storage"
+    root.mkdir()
+
+    base = load_settings(profile="local")
+    settings = base.model_copy(
+        update={
+            "database": base.database.model_copy(
+                update={"dsn": f"sqlite+aiosqlite:///{db_path}"}
+            ),
+            "storage": base.storage.model_copy(update={"root": str(root)}),
+        }
+    )
+
+    container, stack = await build_container(settings)
+    async with container.engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    async with container.session_factory() as session:
+        tenant = await seed_default_tenant(session)
+        await session.commit()
+
+    # D5: subscribe_workflow_engine is `async def` -> MUST be awaited, else the
+    # engine is never subscribed and the workflow never advances.
+    await subscribe_workflow_engine(container)
+    await container.bus.start()
+    try:
+        yield Platform(container=container, tenant=tenant)
+    finally:
+        await container.bus.close()
+        await stack.aclose()
+        await container.engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def slice_env(platform):
+    """A SliceEnv: FastAPI test client + relay + one runner per registered worker."""
+    container = platform.container
+    logger = get_logger("e2e.runner")
+    clock = SystemClock()
+    retry = RetryPolicy(base=timedelta(seconds=1), cap=timedelta(seconds=30))
+    resolver = container.resolver_factory(platform.tenant_ctx)
+
+    runners = {
+        name: WorkerRunner(
+            worker=worker,
+            queue=container.queue,
+            uow_factory=container.uow_factory,
+            resolver=resolver,
+            clock=clock,
+            retry=retry,
+            logger=logger,
+        )
+        for name, worker in build_worker_registry(container).items()
+    }
+    relay = OutboxRelay(container.session_factory, container.bus)
+
+    app = create_app()
+    app.dependency_overrides[get_container] = lambda: container
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://e2e") as client:
+        yield SliceEnv(
+            container=container,
+            tenant=platform.tenant,
+            client=client,
+            relay=relay,
+            runners=runners,
+            clock=clock,
+            logger=logger,
+        )
+    app.dependency_overrides.clear()
