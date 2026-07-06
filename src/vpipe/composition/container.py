@@ -17,7 +17,9 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from vpipe.composition.registry import (
     EVENT_BUS_ADAPTERS,
     STORAGE_FACTORIES,
+    STT_FACTORIES,
     TASK_QUEUE_ADAPTERS,
+    VIDEO_FACTORIES,
     WORKFLOW_ADAPTERS,
 )
 from vpipe.core.clock import SystemClock
@@ -36,6 +38,16 @@ from vpipe.plugins.registry import ConfiguredResolver, InMemoryPluginRegistry
 from vpipe.plugins.storage_local_fs import LocalFsConfig
 
 _log = get_logger("vpipe.composition")
+
+
+class _EmptyConfig(BaseModel):
+    """Placeholder config for providers whose factory ignores it entirely.
+
+    Both the offline fakes AND ``FfmpegVideoFactory`` (no connection knobs)
+    take no config, so this covers every VIDEO provider. STT is different:
+    ``OpenAiSttFactory`` requires a real ``OpenAiSttConfig`` carrying the API
+    key/model, so :func:`_stt_default` builds that instead of this.
+    """
 
 
 @dataclass(frozen=True)
@@ -93,6 +105,37 @@ def _storage_default(settings: Settings) -> tuple[str, BaseModel]:
     )
 
 
+def _video_default(settings: Settings) -> tuple[str, BaseModel]:
+    """Build the ``(name, config)`` default for the VIDEO provider kind.
+
+    Both ``fake`` and ``ffmpeg`` (T10) take no connection knobs, so the empty
+    placeholder config is the real config for either.
+    """
+    provider = settings.video.provider
+    if provider in ("fake", "ffmpeg"):
+        return provider, _EmptyConfig()
+    raise ProviderNotFound(f"video provider {provider!r} is not available in this build")
+
+
+def _stt_default(settings: Settings) -> tuple[str, BaseModel]:
+    """Build the ``(name, config)`` default for the STT provider kind.
+
+    ``fake`` takes no config; ``openai`` (T10) needs the real
+    ``OpenAiSttConfig`` carrying the API key + model read from ``Settings``.
+    """
+    provider = settings.stt.provider
+    if provider == "fake":
+        return provider, _EmptyConfig()
+    if provider == "openai":
+        from vpipe.plugins.stt_openai import OpenAiSttConfig
+
+        return provider, OpenAiSttConfig(
+            api_key=settings.stt.openai_api_key or "",
+            model=settings.stt.openai_model,
+        )
+    raise ProviderNotFound(f"stt provider {provider!r} is not available in this build")
+
+
 async def build_container(settings: Settings) -> tuple[AppContainer, AsyncExitStack]:
     """Wire the whole graph from config; return the container + teardown stack."""
     stack = AsyncExitStack()
@@ -116,12 +159,18 @@ async def build_container(settings: Settings) -> tuple[AppContainer, AsyncExitSt
     )(settings, session_factory, queue, clock)
 
     registry: PluginRegistry = InMemoryPluginRegistry()
-    for factory in STORAGE_FACTORIES:
+    for factory in (*STORAGE_FACTORIES, *VIDEO_FACTORIES, *STT_FACTORIES):
         registry.register(factory)
 
     storage_name, storage_config = _storage_default(settings)
+    # VIDEO/STT providers take LOCAL paths, not tenant-scoped ObjectRefs, so the
+    # resolver returns them unwrapped (no TenantScopedStorage). Each kind builds
+    # its own provider-specific config from Settings (T10: real ffmpeg/openai
+    # adapters need more than the empty placeholder the fakes are happy with).
     defaults: dict[ProviderKind, tuple[str, BaseModel]] = {
         ProviderKind.STORAGE: (storage_name, storage_config),
+        ProviderKind.VIDEO: _video_default(settings),
+        ProviderKind.STT: _stt_default(settings),
     }
 
     def resolver_factory(tenant: TenantContext) -> ProviderResolver:
@@ -147,5 +196,7 @@ async def build_container(settings: Settings) -> tuple[AppContainer, AsyncExitSt
         task_queue=settings.task_queue.backend,
         workflow=settings.workflow_backend,
         storage=settings.storage.provider,
+        video=settings.video.provider,
+        stt=settings.stt.provider,
     )
     return container, stack

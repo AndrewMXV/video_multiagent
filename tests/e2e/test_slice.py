@@ -8,6 +8,10 @@ from vpipe.core.ports.workflow import WorkflowStatus
 async def test_slice_movie_to_clips_end_to_end(slice_env):
     env = slice_env
 
+    # Seed the source object so library_scanner/transcription can storage.get it
+    # (the FAKE video/stt providers ignore the bytes, but the object must exist).
+    await env.put_source_object("media", "library/the-pump.mp4", b"FAKE-VIDEO")
+
     resp = await env.client.post(
         "/movies",
         headers=env.headers,
@@ -28,10 +32,14 @@ async def test_slice_movie_to_clips_end_to_end(slice_env):
     assert state.status is WorkflowStatus.COMPLETED, state
     assert len(state.result["clip_ids"]) == 2
 
-    # movie advanced REGISTERED -> SCANNED -> ANALYZED
+    # movie advanced REGISTERED -> SCANNED -> TRANSCRIBED -> ANALYZED
     movie = await env.get_movie(movie_id)
     assert movie is not None
     assert movie.status is MovieStatus.ANALYZED
+
+    # the transcription stage ran: a TranscriptRecord + transcript object exist
+    assert await env.transcript_record_exists(movie_id)
+    assert await env.get_object("media", f"transcripts/{movie_id}.json")
 
     # exactly two clips discovered (spans [10,25] and [60,78] from the stub analysis)
     clips = await env.list_clips(movie_id)
@@ -40,10 +48,10 @@ async def test_slice_movie_to_clips_end_to_end(slice_env):
 
     # every dispatched task succeeded (commit-before-ack, no DLQ)
     statuses = await env.task_statuses()
-    assert len(statuses) >= 3  # library_scanner, movie_analysis, clip_discovery
+    assert len(statuses) >= 4  # library_scanner, transcription, movie_analysis, clip_discovery
     assert all(s is TaskStatus.SUCCEEDED for s in statuses), statuses
 
     # D3: exactly ONE correlation_id threads every outbox row of the run
-    # (movie.added, movie.scanned, movie.analyzed, 2x clip.discovered).
+    # (movie.added, movie.scanned, transcript.generated, movie.analyzed, 2x clip.discovered).
     correlations = await env.outbox_correlations()
     assert len(correlations) == 1, correlations

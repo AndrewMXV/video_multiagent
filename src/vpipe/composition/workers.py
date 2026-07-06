@@ -21,6 +21,7 @@ from vpipe.persistence.outbox import OutboxRelay
 from vpipe.workers.clip_discovery import ClipDiscovery
 from vpipe.workers.library_scanner import LibraryScanner
 from vpipe.workers.movie_analysis import MovieAnalysis
+from vpipe.workers.transcription import Transcription
 
 _log = get_logger("vpipe.composition.workers")
 
@@ -33,8 +34,13 @@ def _clip_pipeline_path() -> Path:
 
 
 def build_worker_registry(container: AppContainer) -> dict[str, Worker]:
-    """Map ``task_type`` -> worker instance for the three slice workers."""
-    workers: list[Worker] = [LibraryScanner(), MovieAnalysis(), ClipDiscovery()]
+    """Map ``task_type`` -> worker instance for the slice workers."""
+    workers: list[Worker] = [
+        LibraryScanner(),
+        Transcription(),
+        MovieAnalysis(),
+        ClipDiscovery(),
+    ]
     return {worker.task_type: worker for worker in workers}
 
 

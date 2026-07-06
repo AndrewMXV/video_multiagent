@@ -10,19 +10,29 @@ control plane, a multi-tenant schema, and a config-driven `PipelineConfig` —
 plus **one thin vertical slice** wired end-to-end through it:
 
 ```
-MovieAdded → LibraryScanner → MovieAnalysis (stub) → ClipDiscovery (stub) → ClipDiscovered
+MovieAdded → LibraryScanner → Transcription → MovieAnalysis (stub) → ClipDiscovery (stub) → ClipDiscovered
 ```
 
-No FFmpeg/Whisper/LLM providers yet, and only 3 of the eventual ~18 workers
-exist — every external capability sits behind a port (`core/ports/`), so the
-remaining workers and providers drop in against stable seams without touching
-this code. The same builder (`build_container`) wires the FastAPI app, every
-CLI process, and the tests — no business code branches on environment, and the
-**entire stack swaps between a local, Docker-free run and a realistic
-Postgres/Redis/MinIO run via one environment variable**, `APP_PROFILE`.
+Only 4 of the eventual ~18 workers exist — every external capability sits
+behind a port (`core/ports/`), so the remaining workers and providers drop in
+against stable seams without touching this code. The same builder
+(`build_container`) wires the FastAPI app, every CLI process, and the tests —
+no business code branches on environment, and the **entire stack swaps between
+a local, Docker-free run and a realistic Postgres/Redis/MinIO run via one
+environment variable**, `APP_PROFILE`.
+
+**Increment 2** adds the `Transcription` worker: `LibraryScanner` now probes
+real media and `Transcription` extracts its audio and transcribes it, behind
+two new ports, `VideoProcessor` and `SpeechToText`. Both ship an offline fake
+(used everywhere in CI) plus a realistic adapter — FFmpeg (`ffmpeg`/`ffprobe`
+subprocesses) and OpenAI's audio-transcription API — selected the same way as
+every other seam; see [Video/STT providers](#videostt-providers-video--speech-to-text)
+below.
 
 > Full architecture, seam definitions, and rationale:
 > [`docs/superpowers/specs/2026-07-05-media-platform-foundation-design.md`](docs/superpowers/specs/2026-07-05-media-platform-foundation-design.md)
+> (increment 2 — transcription — adds
+> [`docs/superpowers/specs/2026-07-06-increment-2-transcription-design.md`](docs/superpowers/specs/2026-07-06-increment-2-transcription-design.md))
 
 ---
 
@@ -30,6 +40,12 @@ Postgres/Redis/MinIO run via one environment variable**, `APP_PROFILE`.
 
 - Python **3.12+**
 - (Docker path only) Docker + Docker Compose
+- (Real `ffmpeg` VIDEO provider / its gated test only) `ffmpeg` + `ffprobe` on `PATH`
+- (Real `openai` STT provider / its gated test only) an `OPENAI_API_KEY`
+
+None of these are needed for the default local run or `pytest -q`: both the
+VIDEO and STT ports default to a deterministic offline fake everywhere except
+the `docker` profile (see [Video/STT providers](#videostt-providers-video--speech-to-text)).
 
 ## Install
 
@@ -59,13 +75,14 @@ vpipe seed         # create the default tenant (idempotent; slug="default")
 ```
 
 Then, in **separate terminals** (each with `APP_PROFILE=local` exported), start
-the control-plane loops and the three slice workers — each runs forever until
+the control-plane loops and the four slice workers — each runs forever until
 you stop it:
 
 ```bash
 vpipe run-relay                      # OutboxRelay: publishes staged outbox rows to the bus
 vpipe run-engine                     # subscribes the workflow engine to the bus, advances state
-vpipe run-worker library_scanner     # stub file-probe, emits movie.scanned
+vpipe run-worker library_scanner     # probes the source via the VIDEO port, emits movie.scanned
+vpipe run-worker transcription       # extracts audio + transcribes (VIDEO+STT), emits transcript.generated
 vpipe run-worker movie_analysis      # stub analysis, emits movie.analyzed
 vpipe run-worker clip_discovery      # discovers clips per candidate span, emits clip.discovered
 ```
@@ -87,6 +104,21 @@ curl -sS -X POST http://127.0.0.1:8000/movies \
 # -> {"movie_id": "<uuid>"}
 ```
 
+> Note: `POST /movies` only registers the row. The pipeline's first worker
+> (`library_scanner`) reads the media object at `source_path` from object
+> storage, so the workflow completes only if that object already exists there.
+> For a self-contained local run, prefer `vpipe ingest` below — it uploads the
+> file **and** registers the movie in one step.
+
+Ingest a local media file directly — `vpipe ingest` streams the file into
+object storage under the media bucket and registers it as a movie in one step
+(defaults to the seeded tenant; pass `--tenant <uuid>` to target another):
+
+```bash
+vpipe ingest ./sample.mp4 --title "Demo" --source local_fs --language en
+# -> ingested movie <uuid> (source_path=<uuid>/sample.mp4)
+```
+
 Poll the workflow until it completes (`workflow_id` is always `movie:<movie_id>`):
 
 ```bash
@@ -96,7 +128,7 @@ curl -sS http://127.0.0.1:8000/workflows/movie:<movie_id>
 ```
 
 When `status` is `"completed"`, the movie has advanced
-`REGISTERED → SCANNED → ANALYZED`, two clips are `DISCOVERED` (from the two
+`REGISTERED → SCANNED → TRANSCRIBED → ANALYZED`, two clips are `DISCOVERED` (from the two
 stub candidate spans), and every dispatched task is `SUCCEEDED` — the whole
 run is reconstructable from the one `correlation_id` threaded through
 structlog and the `movies`/`clips`/`tasks`/`workflow_instances` tables. See
@@ -124,6 +156,7 @@ Then, exactly as in the local profile, in separate terminals:
 vpipe run-relay
 vpipe run-engine
 vpipe run-worker library_scanner
+vpipe run-worker transcription
 vpipe run-worker movie_analysis
 vpipe run-worker clip_discovery
 uvicorn vpipe.interfaces.main:app
@@ -141,17 +174,47 @@ profile.
 | Task queue  | SQLite (`BEGIN IMMEDIATE`)                  | Postgres (`FOR UPDATE SKIP LOCKED`)           |
 | Workflow    | state machine                               | state machine (Temporal is a future one-knob flip) |
 | Storage     | local-FS (`./storage/local`)                | MinIO                                          |
+| Video (probe/extract-audio) | fake (`fake`, deterministic stub) | FFmpeg (`ffmpeg`, real `ffprobe`/`ffmpeg` subprocesses) |
+| STT (transcribe)            | fake (`fake`, deterministic stub) | OpenAI (`openai`, real Whisper API call)      |
 
 The swap is driven entirely by string knobs in `config/{profile}.yaml` (layered
 over `config/base.yaml`), read once by `load_settings()` / `build_container(settings)`.
 See design spec §9.
+
+### Video/STT providers (`VIDEO` / `SpeechToText`)
+
+`config/{profile}.yaml` selects a provider per port, exactly like storage/event
+bus/task queue:
+
+```yaml
+video:
+  provider: ffmpeg        # fake | ffmpeg
+stt:
+  provider: openai         # fake | openai
+  openai_model: whisper-1
+```
+
+- **`fake`** (`config/local.yaml`, `config/base.yaml`): deterministic, offline,
+  no external binary or network call — what CI and the local profile use.
+- **`ffmpeg`** (`config/docker.yaml`): `FfmpegVideoProcessor` (`src/vpipe/plugins/video_ffmpeg.py`)
+  shells out to `ffprobe`/`ffmpeg` via `asyncio.create_subprocess_exec` (never
+  `shell=True`) to probe duration/streams and extract the audio track.
+  Requires `ffmpeg`/`ffprobe` on `PATH`.
+- **`openai`** (`config/docker.yaml`): `OpenAiSttProvider` (`src/vpipe/plugins/stt_openai.py`)
+  calls `AsyncOpenAI().audio.transcriptions.create(..., response_format="verbose_json")`.
+  Requires `OPENAI_API_KEY` — set it in `.env` (see `.env.example`) or export it
+  directly; the container raises `InvariantViolation` at first use if it's empty.
+
+Both real adapters map transient failures (timeouts, rate limits, 5xx,
+connection drops) to `RetryableError` so the `WorkerRunner` backs off and
+retries instead of dead-lettering; a bad request/auth failure is terminal.
 
 ---
 
 ## Tests
 
 ```bash
-# whole suite (218 passed, 4 skipped as of this increment — see below)
+# whole suite (242 passed, 6 skipped as of this increment — see below)
 .venv/bin/python -m pytest -q
 
 # by tier
@@ -165,16 +228,23 @@ lint-imports
 # realistic-adapter integration tests (Postgres/Redis/MinIO) — opt-in, docker-gated
 docker compose up -d
 VPIPE_DOCKER=1 .venv/bin/python -m pytest tests/integration/test_docker_adapters.py -q
+
+# real ffmpeg VIDEO adapter — opt-in, requires ffmpeg/ffprobe on PATH
+VPIPE_FFMPEG=1 .venv/bin/python -m pytest tests/integration/test_media_real.py -q
+
+# real OpenAI STT adapter — opt-in, requires a live API key (costs money/quota)
+OPENAI_API_KEY=sk-... VPIPE_OPENAI=1 .venv/bin/python -m pytest tests/integration/test_media_real.py -q
 ```
 
-Running just `pytest -q` (no Docker) reports `218 passed, 4 skipped` — the 4
-skips are exactly the Postgres/Redis/MinIO cases in
-`tests/integration/test_docker_adapters.py`, which only run with
-`VPIPE_DOCKER=1` and the compose stack up. "Passes only locally" is treated as
-**not done**: the SQLite and Postgres `TaskQueue` contract suites, and the
-local-FS and MinIO `StorageProvider` contract suites, are both first-class CI
-targets sharing one contract test module each
-(`tests/integration/_taskqueue_contract.py`, `tests/integration/_storage_contract.py`).
+Running just `pytest -q` (no Docker, no `VPIPE_FFMPEG`/`VPIPE_OPENAI`) reports
+`242 passed, 6 skipped` — 4 skips are the Postgres/Redis/MinIO cases in
+`tests/integration/test_docker_adapters.py` (`VPIPE_DOCKER=1` + compose stack
+up), and 2 are the ffmpeg/OpenAI cases in `tests/integration/test_media_real.py`
+above. "Passes only locally" is treated as **not done**: the SQLite and
+Postgres `TaskQueue` contract suites, and the local-FS and MinIO
+`StorageProvider` contract suites, are both first-class CI targets sharing one
+contract test module each (`tests/integration/_taskqueue_contract.py`,
+`tests/integration/_storage_contract.py`).
 
 ---
 
@@ -190,9 +260,11 @@ src/vpipe/
   persistence/   shared SQLAlchemy infra: base, engine, unit-of-work, outbox,
                  task_store (sqlite + postgres), workflow_store
   eventbus/      in_memory.py, redis_streams.py adapters
-  plugins/       plugin registry + storage adapters (local_fs, minio)
-  workers/       the 3 slice workers: library_scanner, movie_analysis,
-                 clip_discovery (+ _template.py for the next ~15)
+  plugins/       plugin registry + storage adapters (local_fs, minio) +
+                 VIDEO/STT adapters: offline fakes (video_fake, stt_fake) +
+                 real ffmpeg/openai adapters (video_ffmpeg, stt_openai)
+  workers/       the slice workers: library_scanner, transcription,
+                 movie_analysis, clip_discovery (+ _template.py for the next ~15)
   composition/   the ONLY ring naming concrete adapters: container.py
                  (build_container), registry.py, workers.py
   interfaces/    api.py (FastAPI), cli.py (Typer), main.py (process entrypoint)
@@ -256,6 +328,41 @@ vpipe migrate && vpipe seed
 Current state at the close of this increment: **218 passed, 4 skipped**
 (the 4 skips are the docker-gated adapter tests, opt in with `VPIPE_DOCKER=1`
 against a running `docker compose up -d` stack).
+
+---
+
+## Definition of done — increment 2, transcription (design spec §8)
+
+- [x] `VIDEO` + `STT` ports (`core/ports/video.py`, `core/ports/stt.py`) with a
+      `fake` adapter (used everywhere in CI) and a realistic adapter each
+      (`ffmpeg`, `openai`); registry + `video`/`stt` config knobs;
+      `OPENAI_API_KEY` read as a secret (env var / `.env`, see `.env.example`).
+- [x] `TRANSCRIBED` movie status + `Movie.mark_transcribed` + `TranscriptGenerated`
+      event; tenant-scoped `TranscriptRecord`/`SqlAlchemyTranscriptRepository`;
+      the transcript payload itself is stored as a tenant-scoped object
+      (`transcripts/<movie_id>.json`); migration `0002_transcripts.py` +
+      drift-guard test updated.
+- [x] `LibraryScanner` probes real media via the `VIDEO` port (fake in CI); the
+      new `Transcription` worker is idempotent (no-ops on an already-TRANSCRIBED
+      movie or an existing `TranscriptRecord`) and resilient (`RetryableError`
+      from either provider propagates for the `WorkerRunner` to back off and
+      retry, never caught by the worker itself).
+- [x] `clip_pipeline.yaml` gains the `transcription` stage (config-only, no
+      reducer changes); the e2e slice reaches `COMPLETED` with a transcript, on
+      the fakes, in CI (`tests/e2e/test_slice.py`).
+- [x] Gated real tests for ffmpeg + OpenAI (`tests/integration/test_media_real.py`,
+      opt-in via `VPIPE_FFMPEG=1` / `OPENAI_API_KEY=... VPIPE_OPENAI=1`); the
+      "realistic adapters named only by the composition root" import-linter
+      contract now also forbids `vpipe.plugins.video_ffmpeg`/`stt_openai`
+      outside `composition/`; this README + `.env.example` document the key and
+      the real (`docker`) profile.
+- [x] Multi-tenant scoping holds for transcript objects (tenant-prefixed key,
+      same `TenantScopedStorage` as every other object) and records (tenant-scoped
+      repository), exercised by the cross-tenant e2e test.
+
+Current state at the close of increment 2: **242 passed, 6 skipped** (4 are the
+docker-gated adapter tests, `VPIPE_DOCKER=1`; 2 are the ffmpeg/OpenAI gated
+tests above — none run in the default `pytest -q`).
 
 ---
 

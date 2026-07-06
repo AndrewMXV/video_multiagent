@@ -27,8 +27,10 @@ from vpipe.composition.workers import build_worker_registry, subscribe_workflow_
 from vpipe.contexts.tenants.infrastructure import seed_default_tenant
 from vpipe.core.clock import SystemClock
 from vpipe.core.config import load_settings
-from vpipe.core.ids import MovieId
+from vpipe.core.ids import MovieId, new_tenant_id
 from vpipe.core.observability import configure_logging, get_logger
+from vpipe.core.ports.plugins import ProviderKind
+from vpipe.core.ports.storage import ObjectRef, StorageProvider
 from vpipe.core.ports.task_queue import TaskStatus
 from vpipe.core.ports.workflow import WorkflowState, WorkflowStatus
 from vpipe.core.runner import RetryPolicy, WorkerRunner
@@ -126,6 +128,61 @@ class SliceEnv:
         async with self.container.session_factory() as session:
             result = await session.execute(select(TaskORM.status))
             return list(result.scalars().all())
+
+    def _storage(self, tenant_ctx: TenantContext | None = None) -> StorageProvider:
+        """Tenant-scoped storage exactly as the workers see it.
+
+        Resolving through the container's resolver applies the same
+        ``t/<tenant_id>/`` prefixing the runners' storage uses, so an object
+        seeded here lands where LibraryScanner/Transcription read it.
+        """
+        resolver = self.container.resolver_factory(tenant_ctx or self.tenant_ctx)
+        return resolver.resolve(ProviderKind.STORAGE)  # type: ignore[return-value]
+
+    async def put_source_object(self, bucket: str, key: str, data: bytes) -> None:
+        """Seed a source object into tenant-scoped storage before pump()."""
+        await self._storage().put(ObjectRef(bucket=bucket, key=key), data)
+
+    async def get_object(self, bucket: str, key: str) -> bytes:
+        """Read back an object from tenant-scoped storage as bytes."""
+        chunks = [chunk async for chunk in self._storage().get(ObjectRef(bucket=bucket, key=key))]
+        return b"".join(chunks)
+
+    async def register_movie(
+        self,
+        *,
+        source_path: str,
+        language: str = "en",
+        title: str = "E2E Movie",
+        source: str = "library",
+    ) -> str:
+        """POST /movies through the real HTTP edge; return the new movie id."""
+        resp = await self.client.post(
+            "/movies",
+            headers=self.headers,
+            json={
+                "title": title,
+                "source_path": source_path,
+                "source": source,
+                "language": language,
+            },
+        )
+        assert resp.status_code in (200, 201), resp.text
+        return resp.json()["movie_id"]
+
+    async def transcript_record_exists(
+        self, movie_id: str, *, other_tenant: bool = False
+    ) -> bool:
+        """True iff a TranscriptRecord for ``movie_id`` is visible to the tenant.
+
+        With ``other_tenant=True`` the lookup is scoped to a DIFFERENT tenant,
+        proving the record is invisible outside its owner's tenant-scoped repo.
+        """
+        tenant_ctx = (
+            TenantContext(tenant_id=new_tenant_id()) if other_tenant else self.tenant_ctx
+        )
+        async with self.container.uow_factory(tenant_ctx) as uow:
+            return await uow.transcripts.get_for_movie(MovieId(movie_id)) is not None
 
     async def get_movie(self, movie_id: str):
         async with self.container.uow_factory(self.tenant_ctx) as uow:

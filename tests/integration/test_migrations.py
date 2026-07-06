@@ -19,6 +19,7 @@ CORE_TABLES = {
     "outbox",
     "workflow_instances",
     "processed_advances",
+    "transcripts",
 }
 STUB_TABLES = {"channels", "publications", "analytics", "compliance_events"}
 

@@ -29,11 +29,13 @@ class MovieAnalysis(Worker):
         movie = await ctx.uow.movies.get(movie_id)
         if movie is None:
             raise InvariantViolation(f"movie_analysis: movie {movie_id} not found")
-        if movie.status != MovieStatus.SCANNED:
+        if movie.status != MovieStatus.TRANSCRIBED:
             # Idempotent no-op: a redelivered task raced a completed analysis
-            # (or the movie isn't scanned yet / has since failed). The work
-            # already happened; skip rather than raise InvalidStateTransition
-            # on the losing delivery.
+            # (or the movie isn't transcribed yet / has since failed). Analysis
+            # is the edge TRANSCRIBED -> ANALYZED (T3 inserted TRANSCRIBED
+            # between SCANNED and ANALYZED), so a movie that is not TRANSCRIBED
+            # is skipped rather than raising InvalidStateTransition on the
+            # losing delivery.
             ctx.logger.info(
                 "movie_analysis.skip_already_done",
                 movie_id=str(movie_id),

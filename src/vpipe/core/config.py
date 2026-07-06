@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -65,6 +65,24 @@ class StorageSettings(BaseModel):
     region: str | None = None
 
 
+class VideoSettings(BaseModel):
+    """Video-processing provider selector (VIDEO port)."""
+
+    provider: Literal["fake", "ffmpeg"] = "fake"
+
+
+class SttSettings(BaseModel):
+    """Speech-to-text provider selector plus OpenAI-specific knobs (STT port)."""
+
+    provider: Literal["fake", "openai"] = "fake"
+    openai_model: str = "whisper-1"
+    # Read from the plain ``OPENAI_API_KEY`` env var when not set via config; a
+    # nested ``VPIPE_STT__OPENAI_API_KEY`` or YAML value still takes precedence.
+    openai_api_key: str | None = Field(
+        default_factory=lambda: os.environ.get("OPENAI_API_KEY")
+    )
+
+
 class Settings(BaseSettings):
     """Top-level settings; nested sections map to config sub-trees."""
 
@@ -81,6 +99,8 @@ class Settings(BaseSettings):
     task_queue: TaskQueueSettings = TaskQueueSettings()
     workflow_backend: Literal["state_machine"] = "state_machine"
     storage: StorageSettings = StorageSettings()
+    video: VideoSettings = VideoSettings()
+    stt: SttSettings = SttSettings()
 
     @classmethod
     def settings_customise_sources(

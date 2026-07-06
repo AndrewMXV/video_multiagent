@@ -8,10 +8,16 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from enum import StrEnum
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 
-from vpipe.contexts.movies.integration import MovieAdded, MovieAnalyzed, MovieScanned
+from vpipe.contexts.movies.integration import (
+    MovieAdded,
+    MovieAnalyzed,
+    MovieScanned,
+    TranscriptGenerated,
+)
 from vpipe.core.errors import InvalidStateTransition, InvariantViolation
 from vpipe.core.events import DomainEvent, EventMeta, make_meta
 from vpipe.core.ids import MovieId, TenantId, new_movie_id
@@ -24,6 +30,7 @@ class MovieStatus(StrEnum):
 
     REGISTERED = "registered"
     SCANNED = "scanned"
+    TRANSCRIBED = "transcribed"
     ANALYZED = "analyzed"
     FAILED = "failed"
 
@@ -31,7 +38,8 @@ class MovieStatus(StrEnum):
 # Allowed forward transitions (terminal states have no outgoing edges).
 _ALLOWED: dict[MovieStatus, set[MovieStatus]] = {
     MovieStatus.REGISTERED: {MovieStatus.SCANNED, MovieStatus.FAILED},
-    MovieStatus.SCANNED: {MovieStatus.ANALYZED, MovieStatus.FAILED},
+    MovieStatus.SCANNED: {MovieStatus.TRANSCRIBED, MovieStatus.FAILED},
+    MovieStatus.TRANSCRIBED: {MovieStatus.ANALYZED, MovieStatus.FAILED},
     MovieStatus.ANALYZED: {MovieStatus.FAILED},
     MovieStatus.FAILED: set(),
 }
@@ -143,6 +151,26 @@ class Movie(BaseModel):
             )
         )
 
+    def mark_transcribed(
+        self, *, bucket: str, key: str, language: str, segment_count: int
+    ) -> None:
+        """Transition SCANNED → TRANSCRIBED, recording ``transcript.generated``."""
+        if not bucket or not key or not language:
+            raise InvariantViolation("transcript ref/language must be non-empty")
+        if segment_count < 0:
+            raise InvariantViolation("segment_count must be >= 0")
+        self._transition(MovieStatus.TRANSCRIBED)
+        self.updated_at = _now()
+        self._record(
+            TranscriptGenerated(
+                movie_id=self.id,
+                bucket=bucket,
+                key=key,
+                language=language,
+                segment_count=segment_count,
+            )
+        )
+
     def mark_analyzed(self, summary: dict) -> None:
         """Transition SCANNED → ANALYZED, recording ``movie.analyzed``."""
         for key in ("scene_count", "dominant_emotion", "candidate_spans"):
@@ -201,3 +229,18 @@ class Movie(BaseModel):
             producer=_PRODUCER,
         )
         self._events.append((event, meta))
+
+
+class TranscriptRecord(BaseModel):
+    """DB source-of-truth that a transcript object exists for a movie."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: UUID
+    tenant_id: TenantId
+    movie_id: MovieId
+    language: str
+    segment_count: int
+    bucket: str
+    key: str
+    created_at: datetime

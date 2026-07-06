@@ -1,0 +1,31 @@
+import pytest
+
+from vpipe.composition.container import build_container
+from vpipe.core.config import load_settings
+from vpipe.core.ids import new_tenant_id
+from vpipe.core.ports.plugins import ProviderKind
+from vpipe.core.tenancy import TenantContext
+from vpipe.plugins.stt_fake import FakeSttProvider
+from vpipe.plugins.video_fake import FakeVideoProcessor
+
+pytestmark = pytest.mark.asyncio
+
+
+async def test_local_container_resolves_fake_media_providers() -> None:
+    container, stack = await build_container(load_settings("local"))
+    try:
+        resolver = container.resolver_factory(TenantContext(tenant_id=new_tenant_id()))
+        assert isinstance(resolver.resolve(ProviderKind.VIDEO), FakeVideoProcessor)
+        assert isinstance(resolver.resolve(ProviderKind.STT), FakeSttProvider)
+    finally:
+        await stack.aclose()
+
+
+def test_clip_pipeline_has_transcription_stage() -> None:
+    from vpipe.core.pipeline import load_pipeline
+    cfg = load_pipeline("config/pipelines/clip_pipeline.yaml")
+    stages = [s.worker for s in cfg.stages]
+    assert stages == ["library_scanner", "transcription", "movie_analysis", "clip_discovery"]
+    # transcription advances on transcript.generated
+    tr = next(s for s in cfg.stages if s.worker == "transcription")
+    assert tr.on_event == "transcript.generated"

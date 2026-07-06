@@ -15,6 +15,13 @@ _ANALYSIS = {
     "language": "en",
 }
 
+_TRANSCRIPT = {
+    "bucket": "media",
+    "key": "transcripts/bbb.json",
+    "language": "en",
+    "segment_count": 3,
+}
+
 
 @pytest.fixture(autouse=True)
 def _reset_correlation():
@@ -59,16 +66,19 @@ def test_forward_only_scan_then_analyze() -> None:
     movie.mark_scanned(120.0)
     assert movie.status is MovieStatus.SCANNED
     assert movie.duration == 120.0
+    movie.mark_transcribed(**_TRANSCRIPT)
+    assert movie.status is MovieStatus.TRANSCRIBED
     movie.mark_analyzed(_ANALYSIS)
     assert movie.status is MovieStatus.ANALYZED
     types = [e.event_type for e, _ in movie.pull_events()]
-    assert types == ["movie.added", "movie.scanned", "movie.analyzed"]
+    assert types == ["movie.added", "movie.scanned", "transcript.generated", "movie.analyzed"]
 
 
 def test_events_share_one_correlation_id() -> None:
     # D3: make_meta threads one correlation across every event on the run.
     movie = _register()
     movie.mark_scanned(120.0)
+    movie.mark_transcribed(**_TRANSCRIPT)
     movie.mark_analyzed(_ANALYSIS)
     correlations = {meta.correlation_id for _, meta in movie.pull_events()}
     assert len(correlations) == 1
@@ -77,6 +87,7 @@ def test_events_share_one_correlation_id() -> None:
 def test_illegal_transition_analyzed_to_scanned_raises() -> None:
     movie = _register()
     movie.mark_scanned(120.0)
+    movie.mark_transcribed(**_TRANSCRIPT)
     movie.mark_analyzed(_ANALYSIS)
     with pytest.raises(InvalidStateTransition):
         movie.mark_scanned(120.0)
@@ -112,3 +123,40 @@ def test_release_year_1500_raises() -> None:
             source_path="/library/old.mp4",
             release_year=1500,
         )
+
+
+def test_mark_transcribed_transitions_and_records_event() -> None:
+    m = Movie.register(
+        tenant_id=new_tenant_id(), title="t", source="local_fs",
+        language="en", source_path="movies/x.mp4",
+    )
+    m.mark_scanned(90.0)
+    m.pull_events()  # drain add/scan
+    m.mark_transcribed(bucket="media", key="transcripts/x.json", language="en", segment_count=2)
+    assert m.status is MovieStatus.TRANSCRIBED
+    events = m.pull_events()
+    assert len(events) == 1
+    ev, _meta = events[0]
+    assert ev.event_type == "transcript.generated"
+    assert ev.movie_id == m.id and ev.segment_count == 2 and ev.key == "transcripts/x.json"
+
+
+def test_mark_transcribed_requires_scanned_first() -> None:
+    m = Movie.register(
+        tenant_id=new_tenant_id(), title="t", source="local_fs",
+        language="en", source_path="movies/y.mp4",
+    )
+    # still REGISTERED -> illegal
+    with pytest.raises(InvalidStateTransition):
+        m.mark_transcribed(bucket="media", key="k", language="en", segment_count=1)
+
+
+def test_mark_transcribed_rejects_bad_input_without_transitioning() -> None:
+    m = Movie.register(
+        tenant_id=new_tenant_id(), title="t", source="local_fs",
+        language="en", source_path="movies/z.mp4",
+    )
+    m.mark_scanned(90.0)
+    with pytest.raises(InvariantViolation):
+        m.mark_transcribed(bucket="", key="k", language="en", segment_count=1)
+    assert m.status is MovieStatus.SCANNED  # unchanged

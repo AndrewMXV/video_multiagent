@@ -1,0 +1,33 @@
+"""Video-processing port. Inc 2 subset: probe + audio extraction on local files.
+
+Cut/render methods are added behind THIS same port in increment 4. Adapters
+operate on local temp Paths; the Transcription worker owns the storage I/O.
+"""
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from pathlib import Path
+
+
+@dataclass(frozen=True, slots=True)
+class MediaInfo:
+    """Result of probing a media file."""
+
+    duration: float
+    has_audio: bool
+    container: str | None = None
+    video_codec: str | None = None
+    audio_codec: str | None = None
+
+
+class VideoProcessor(ABC):
+    """Extracts information and audio from a media file on the local filesystem."""
+
+    @abstractmethod
+    async def probe(self, path: Path) -> MediaInfo:
+        """Return container/stream info for the media file at ``path``."""
+
+    @abstractmethod
+    async def extract_audio(self, src: Path, dst: Path, *, fmt: str = "mp3") -> None:
+        """Extract the audio track of ``src`` into ``dst`` in ``fmt``."""

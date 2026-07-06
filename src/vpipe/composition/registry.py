@@ -23,6 +23,10 @@ from vpipe.persistence.task_store_postgres import PostgresTaskQueue
 from vpipe.persistence.workflow_store import StateMachineWorkflowEngine
 from vpipe.plugins.storage_local_fs import LocalFsStorageFactory
 from vpipe.plugins.storage_minio import MinioStorageFactory
+from vpipe.plugins.stt_fake import FakeSttFactory
+from vpipe.plugins.stt_openai import OpenAiSttFactory
+from vpipe.plugins.video_fake import FakeVideoFactory
+from vpipe.plugins.video_ffmpeg import FfmpegVideoFactory
 
 
 def _build_in_memory_bus(settings: Settings) -> EventBus:
@@ -89,3 +93,10 @@ WORKFLOW_ADAPTERS: dict[
 }
 
 STORAGE_FACTORIES: list[PluginFactory] = [LocalFsStorageFactory(), MinioStorageFactory()]
+
+# VIDEO / STT factory tables. The offline fakes ship in every build; the real
+# adapters (ffmpeg / openai) are appended here in T10 — container logic is
+# untouched, exactly like the storage/event-bus/task-queue tables above.
+VIDEO_FACTORIES: list[PluginFactory] = [FakeVideoFactory(), FfmpegVideoFactory()]
+
+STT_FACTORIES: list[PluginFactory] = [FakeSttFactory(), OpenAiSttFactory()]

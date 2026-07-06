@@ -1,0 +1,123 @@
+"""Real VideoProcessor adapter over the ffmpeg/ffprobe CLI (no dependency, subprocess only).
+
+Every invocation runs via ``asyncio.create_subprocess_exec`` with an explicit
+argument list -- never ``shell=True`` -- so paths cannot be shell-injected. A
+missing binary or a nonzero exit is a plain (terminal) exception; a timeout is
+the one condition mapped to :class:`RetryableError` so the runner backs off
+and retries instead of dead-lettering a merely-slow probe/encode.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import ClassVar
+
+from pydantic import BaseModel
+
+from vpipe.core.errors import RetryableError
+from vpipe.core.observability import get_logger
+from vpipe.core.ports.plugins import PluginFactory, ProviderKind
+from vpipe.core.ports.video import MediaInfo, VideoProcessor
+
+_logger = get_logger(__name__)
+
+_PROBE_TIMEOUT_S = 30.0
+_EXTRACT_TIMEOUT_S = 600.0
+
+
+class _FfmpegVideoConfig(BaseModel):
+    """The ffmpeg adapter needs no connection knobs; kept for registry symmetry."""
+
+
+async def _run_subprocess(argv: list[str], *, timeout_s: float) -> tuple[int, bytes, bytes]:
+    """Run ``argv`` (no shell) and collect (returncode, stdout, stderr).
+
+    Raises:
+        RetryableError: the process did not finish within ``timeout_s``.
+        FileNotFoundError: the binary named by ``argv[0]`` is not on PATH
+            (propagates as-is -- a plain, terminal exception).
+    """
+    proc = await asyncio.create_subprocess_exec(
+        *argv,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+    except TimeoutError as exc:
+        proc.kill()
+        await proc.wait()
+        raise RetryableError(
+            f"{argv[0]} timed out after {timeout_s}s running {argv!r}"
+        ) from exc
+    assert proc.returncode is not None
+    return proc.returncode, stdout, stderr
+
+
+class FfmpegVideoProcessor(VideoProcessor):
+    """Probes + extracts audio via the ffmpeg/ffprobe CLI."""
+
+    def __init__(
+        self,
+        *,
+        probe_timeout_s: float = _PROBE_TIMEOUT_S,
+        extract_timeout_s: float = _EXTRACT_TIMEOUT_S,
+    ) -> None:
+        self._probe_timeout_s = probe_timeout_s
+        self._extract_timeout_s = extract_timeout_s
+
+    async def probe(self, path: Path) -> MediaInfo:
+        argv = [
+            "ffprobe",
+            "-v", "quiet",
+            "-print_format", "json",
+            "-show_format",
+            "-show_streams",
+            str(path),
+        ]
+        code, stdout, stderr = await _run_subprocess(argv, timeout_s=self._probe_timeout_s)
+        if code != 0:
+            raise RuntimeError(
+                f"ffprobe exited {code} probing {path}: {stderr.decode(errors='replace')}"
+            )
+        data = json.loads(stdout)
+        fmt = data.get("format", {}) or {}
+        streams = data.get("streams", []) or []
+        has_audio = any(s.get("codec_type") == "audio" for s in streams)
+        video_codec = next(
+            (s.get("codec_name") for s in streams if s.get("codec_type") == "video"), None
+        )
+        audio_codec = next(
+            (s.get("codec_name") for s in streams if s.get("codec_type") == "audio"), None
+        )
+        duration_raw = fmt.get("duration")
+        duration = float(duration_raw) if duration_raw is not None else 0.0
+        return MediaInfo(
+            duration=duration,
+            has_audio=has_audio,
+            container=fmt.get("format_name"),
+            video_codec=video_codec,
+            audio_codec=audio_codec,
+        )
+
+    async def extract_audio(self, src: Path, dst: Path, *, fmt: str = "mp3") -> None:
+        codec = "libmp3lame" if fmt == "mp3" else fmt
+        argv = ["ffmpeg", "-y", "-i", str(src), "-vn", "-acodec", codec, str(dst)]
+        code, _stdout, stderr = await _run_subprocess(argv, timeout_s=self._extract_timeout_s)
+        if code != 0:
+            raise RuntimeError(
+                f"ffmpeg exited {code} extracting audio from {src}: "
+                f"{stderr.decode(errors='replace')}"
+            )
+
+
+class FfmpegVideoFactory(PluginFactory):
+    """Registers :class:`FfmpegVideoProcessor` under ``(VIDEO, 'ffmpeg')``."""
+
+    kind: ClassVar[ProviderKind] = ProviderKind.VIDEO
+    name: ClassVar[str] = "ffmpeg"
+    config_model: ClassVar[type[BaseModel]] = _FfmpegVideoConfig
+
+    def create(self, config: BaseModel) -> object:  # noqa: ARG002 - no knobs to read
+        return FfmpegVideoProcessor()

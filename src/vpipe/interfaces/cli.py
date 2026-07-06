@@ -6,7 +6,10 @@ composition helpers. No adapter is named here.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 from datetime import timedelta
+from pathlib import Path
+from uuid import uuid4
 
 import typer
 from alembic import command as alembic_command
@@ -18,13 +21,19 @@ from vpipe.composition.workers import (
     build_worker_registry,
     subscribe_workflow_engine,
 )
+from vpipe.contexts.movies.application import RegisterMovie, RegisterMovieCommand
 from vpipe.contexts.tenants.infrastructure import seed_default_tenant
 from vpipe.core.clock import SystemClock
 from vpipe.core.config import load_settings
 from vpipe.core.ids import TenantId
 from vpipe.core.observability import configure_logging, get_logger
+from vpipe.core.ports.plugins import ProviderKind
+from vpipe.core.ports.storage import ObjectRef
 from vpipe.core.runner import RetryPolicy, WorkerRunner
 from vpipe.core.tenancy import TenantContext
+
+_MEDIA_BUCKET = "media"
+_UPLOAD_CHUNK = 1 << 20  # 1 MiB streaming chunk
 
 app = typer.Typer(help="vpipe control-plane CLI")
 _logger = get_logger("vpipe.interfaces.cli")
@@ -131,6 +140,80 @@ def run_worker(worker_type: str, poll: float = 1.0, lease: float = 60.0) -> None
             await stack.aclose()
 
     asyncio.run(_run())
+
+
+async def _file_chunks(path: Path) -> AsyncIterator[bytes]:
+    """Yield ``path`` in fixed-size chunks so large media never loads fully."""
+    with path.open("rb") as fh:
+        while chunk := fh.read(_UPLOAD_CHUNK):
+            yield chunk
+
+
+async def _resolve_ingest_tenant(container, tenant: str | None) -> TenantContext:
+    """Return the target :class:`TenantContext` for ingest.
+
+    Uses ``--tenant`` when supplied; otherwise seeds/looks up the default tenant
+    (mirrors ``run-worker``) so a first local ingest just works.
+    """
+    if tenant is not None:
+        return TenantContext(tenant_id=TenantId(tenant))
+    async with container.session_factory() as session:
+        default = await seed_default_tenant(session)
+        await session.commit()
+    return TenantContext(tenant_id=TenantId(str(default.id)))
+
+
+async def _ingest(
+    path: Path, title: str, source: str, language: str, tenant: str | None
+) -> None:
+    """Stream ``path`` into tenant-scoped storage and register it as a Movie."""
+    settings = load_settings()
+    container, stack = await build_container(settings)
+    try:
+        tenant_ctx = await _resolve_ingest_tenant(container, tenant)
+        storage = container.resolver_factory(tenant_ctx).resolve(ProviderKind.STORAGE)
+        # Opaque, collision-free key under the shared media bucket. Workers read
+        # the source via ObjectRef(bucket="media", key=source_path), so the key
+        # stored here IS the movie's source_path.
+        key = f"{uuid4()}/{path.name}"
+        ref = ObjectRef(bucket=_MEDIA_BUCKET, key=key)
+        await storage.put(ref, _file_chunks(path))
+
+        use_case = RegisterMovie(container.uow_factory)
+        movie_id = await use_case.execute(
+            RegisterMovieCommand(
+                tenant_id=tenant_ctx.tenant_id,
+                title=title,
+                source_path=key,
+                source=source,
+                language=language,
+            )
+        )
+        typer.echo(f"ingested movie {movie_id} (source_path={key})")
+        _logger.info(
+            "cli.ingest.done",
+            movie_id=str(movie_id),
+            tenant_id=str(tenant_ctx.tenant_id),
+            source_path=key,
+        )
+    finally:
+        await stack.aclose()
+
+
+@app.command()
+def ingest(
+    file: str,
+    title: str = typer.Option(..., help="Human-readable movie title."),
+    source: str = "local_fs",
+    language: str = "en",
+    tenant: str | None = None,
+) -> None:
+    """Stream a local media FILE into object storage and register it as a Movie."""
+    configure_logging(json=False)
+    path = Path(file)
+    if not path.is_file():
+        raise typer.BadParameter(f"file not found: {file}")
+    asyncio.run(_ingest(path, title, source, language, tenant))
 
 
 if __name__ == "__main__":

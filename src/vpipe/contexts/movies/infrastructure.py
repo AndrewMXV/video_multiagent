@@ -13,7 +13,7 @@ from sqlalchemy import Float, Integer, String, UniqueConstraint, Uuid, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
 
-from vpipe.contexts.movies.domain import Movie, MovieStatus
+from vpipe.contexts.movies.domain import Movie, MovieStatus, TranscriptRecord
 from vpipe.core.errors import CrossTenantAccess, InvariantViolation
 from vpipe.core.tenancy import TenantContext
 from vpipe.persistence.base import Base, PortableJSON, TenantMixin, TimestampMixin
@@ -146,4 +146,74 @@ class SqlAlchemyMovieRepository:
             status=MovieStatus(orm.status),
             created_at=orm.created_at,
             updated_at=orm.updated_at,
+        )
+
+
+class TranscriptRecordORM(Base, TenantMixin, TimestampMixin):
+    """Transcripts table. Uniqueness is per-tenant on the movie."""
+
+    __tablename__ = "transcripts"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "movie_id", name="uq_transcripts_tenant_movie"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(), primary_key=True)
+    movie_id: Mapped[UUID] = mapped_column(Uuid(), index=True)
+    language: Mapped[str] = mapped_column(String)
+    segment_count: Mapped[int] = mapped_column(Integer)
+    bucket: Mapped[str] = mapped_column(String)
+    key: Mapped[str] = mapped_column(String)
+
+
+class SqlAlchemyTranscriptRepository:
+    """Tenant-scoped TranscriptRepository over an AsyncSession."""
+
+    def __init__(self, session: AsyncSession, tenant: TenantContext) -> None:
+        self._session = session
+        self._tenant = tenant
+
+    async def add(self, rec: TranscriptRecord) -> TranscriptRecord:
+        self._guard_tenant(rec)
+        self._session.add(
+            TranscriptRecordORM(
+                id=rec.id,
+                tenant_id=self._tenant.tenant_id,
+                movie_id=rec.movie_id,
+                language=rec.language,
+                segment_count=rec.segment_count,
+                bucket=rec.bucket,
+                key=rec.key,
+            )
+        )
+        await self._session.flush()
+        return rec
+
+    async def get_for_movie(self, movie_id: UUID) -> TranscriptRecord | None:
+        stmt = select(TranscriptRecordORM).where(
+            TranscriptRecordORM.tenant_id == self._tenant.tenant_id,
+            TranscriptRecordORM.movie_id == movie_id,
+        )
+        row = (await self._session.execute(stmt)).scalar_one_or_none()
+        return self._to_domain(row) if row is not None else None
+
+    # --- helpers ----------------------------------------------------------
+
+    def _guard_tenant(self, rec: TranscriptRecord) -> None:
+        if rec.tenant_id != self._tenant.tenant_id:
+            raise CrossTenantAccess(
+                f"transcript tenant {rec.tenant_id} != scope {self._tenant.tenant_id}"
+            )
+
+    def _to_domain(self, row: TranscriptRecordORM) -> TranscriptRecord:
+        if row.tenant_id != self._tenant.tenant_id:
+            raise CrossTenantAccess(f"transcript {row.id} belongs to another tenant")
+        return TranscriptRecord(
+            id=row.id,
+            tenant_id=row.tenant_id,
+            movie_id=row.movie_id,
+            language=row.language,
+            segment_count=row.segment_count,
+            bucket=row.bucket,
+            key=row.key,
+            created_at=row.created_at,
         )

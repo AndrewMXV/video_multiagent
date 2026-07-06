@@ -37,6 +37,19 @@ class MovieScanned(DomainEvent):
 
 
 @register
+class TranscriptGenerated(DomainEvent):
+    """Transcriber produced a transcript for this movie (SCANNED -> TRANSCRIBED)."""
+
+    event_type: ClassVar[str] = "transcript.generated"
+
+    movie_id: UUID
+    bucket: str
+    key: str
+    language: str
+    segment_count: int
+
+
+@register
 class MovieAnalyzed(DomainEvent):
     """MovieAnalysis produced candidate spans + dominant emotion."""
 

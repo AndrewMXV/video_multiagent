@@ -89,12 +89,13 @@ async def test_teardown_disposes_engine(tmp_path, monkeypatch) -> None:
     assert disposed["count"] == 1
 
 
-async def test_build_worker_registry_has_three_slice_workers(tmp_path) -> None:
+async def test_build_worker_registry_has_slice_workers(tmp_path) -> None:
     container, stack = await build_container(_local_settings(tmp_path))
     try:
         workers = build_worker_registry(container)
         assert set(workers) == {
             "library_scanner",
+            "transcription",
             "movie_analysis",
             "clip_discovery",
         }
@@ -108,9 +109,9 @@ async def test_subscribe_workflow_engine_registers_and_subscribes(tmp_path) -> N
     container, stack = await build_container(_local_settings(tmp_path))
     try:
         subs = await subscribe_workflow_engine(container)
-        # trigger event + 3 stage result events, deduped == 4 subscriptions.
+        # trigger event + 4 stage result events, deduped == 5 subscriptions.
         # No separate start call is wired (D1): the trigger auto-starts on_event.
-        assert len(subs) == 4
+        assert len(subs) == 5
         for sub in subs:
             await sub.unsubscribe()
     finally:

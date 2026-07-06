@@ -109,15 +109,30 @@ class FakeStorage:
         raise NotImplementedError
 
 
+class _FakeStorageWithObject:
+    """Fake storage whose `get()` streams bytes for one known object key."""
+
+    def __init__(self, key: str, chunk: bytes = b"FAKE-MEDIA-BYTES") -> None:
+        self._key = key
+        self._chunk = chunk
+
+    async def get(self, ref):
+        assert ref.key == self._key, f"unexpected object key {ref.key!r}"
+        yield self._chunk
+
+
 class FakeResolver:
-    def __init__(self) -> None:
-        self._storage = FakeStorage()
+    def __init__(self, *, video: object | None = None, storage: object | None = None) -> None:
+        self._storage = storage if storage is not None else FakeStorage()
+        self._video = video
         self.resolved: list[ProviderKind] = []
 
     def resolve(self, kind: ProviderKind, name: str | None = None) -> object:
         self.resolved.append(kind)
         if kind is ProviderKind.STORAGE:
             return self._storage
+        if kind is ProviderKind.VIDEO and self._video is not None:
+            return self._video
         raise ProviderNotFound(f"no fake provider for {kind}")
 
 
@@ -161,6 +176,16 @@ def make_scanned_movie(tenant: TenantContext, duration: float = 120.0) -> Movie:
     movie.pull_events()          # drop the movie.added event from registration
     movie.mark_scanned(duration)
     movie.pull_events()          # drop the movie.scanned event
+    return movie
+
+
+def make_transcribed_movie(tenant: TenantContext, duration: float = 120.0) -> Movie:
+    """Build a movie advanced REGISTERED -> SCANNED -> TRANSCRIBED."""
+    movie = make_scanned_movie(tenant, duration)
+    movie.mark_transcribed(
+        bucket="media", key="transcripts/x.json", language="en", segment_count=2,
+    )
+    movie.pull_events()          # drop the transcript.generated event
     return movie
 
 
@@ -254,6 +279,7 @@ async def test_discover_clips_skips_already_discovered_spans():
 # LibraryScanner worker                                                        #
 # --------------------------------------------------------------------------- #
 async def test_library_scanner_marks_scanned_and_emits_movie_scanned():
+    from vpipe.plugins.video_fake import FakeVideoProcessor
     from vpipe.workers.library_scanner import LibraryScanner
 
     tenant = TenantContext(tenant_id=TenantId(str(uuid4())))
@@ -264,7 +290,10 @@ async def test_library_scanner_marks_scanned_and_emits_movie_scanned():
     movie.pull_events()                       # drop movie.added
     uow = FakeUnitOfWork(tenant)
     await uow.movies.add(movie)
-    resolver = FakeResolver()
+    resolver = FakeResolver(
+        video=FakeVideoProcessor(),
+        storage=_FakeStorageWithObject(movie.source_path),
+    )
     ctx = make_ctx(uow, resolver)
     task = make_task("library_scanner", movie.id, tenant_id=tenant.tenant_id)
 
@@ -274,11 +303,39 @@ async def test_library_scanner_marks_scanned_and_emits_movie_scanned():
     assert reloaded.status == MovieStatus.SCANNED
     assert reloaded.duration is not None and reloaded.duration > 0
     assert ProviderKind.STORAGE in resolver.resolved     # storage seam was touched
+    assert ProviderKind.VIDEO in resolver.resolved       # video seam was touched
     assert len(result.events) == 1
     event, _meta = result.events[0]
     assert event.event_type == "movie.scanned"
     assert "movie_id" in _payload_of(event)              # D2
     assert result.followups == []                        # worker stays pure
+
+
+async def test_library_scanner_sets_duration_from_probe() -> None:
+    """The scanner reports the real probed duration, not a hardcoded stub."""
+    from vpipe.plugins.video_fake import FakeVideoProcessor
+    from vpipe.workers.library_scanner import LibraryScanner
+
+    tenant = TenantContext(tenant_id=TenantId(str(uuid4())))
+    movie = Movie.register(
+        tenant_id=tenant.tenant_id, title="M", source="local",
+        language="en", source_path="/library/m.mp4",
+    )
+    movie.pull_events()                       # drop movie.added -> status REGISTERED
+    uow = FakeUnitOfWork(tenant)
+    await uow.movies.add(movie)
+    resolver = FakeResolver(
+        video=FakeVideoProcessor(),
+        storage=_FakeStorageWithObject(movie.source_path),
+    )
+    ctx = make_ctx(uow, resolver)
+    task = make_task("library_scanner", movie.id, tenant_id=tenant.tenant_id)
+
+    result = await LibraryScanner().handle(task, ctx)
+
+    reloaded = await uow.movies.get(movie.id)
+    assert reloaded.duration == 90.0            # FakeVideoProcessor stub duration
+    assert any(e.event_type == "movie.scanned" for e, _ in result.events)
 
 
 async def test_library_scanner_idempotent_on_already_scanned():
@@ -306,7 +363,7 @@ async def test_movie_analysis_marks_analyzed_with_two_spans():
     from vpipe.workers.movie_analysis import MovieAnalysis
 
     tenant = TenantContext(tenant_id=TenantId(str(uuid4())))
-    movie = make_scanned_movie(tenant, duration=120.0)
+    movie = make_transcribed_movie(tenant, duration=120.0)
     uow = FakeUnitOfWork(tenant)
     await uow.movies.add(movie)
     ctx = make_ctx(uow)
@@ -325,11 +382,47 @@ async def test_movie_analysis_marks_analyzed_with_two_spans():
     assert result.followups == []
 
 
+async def test_movie_analysis_runs_on_transcribed_movie():
+    """After T3 inserts TRANSCRIBED, analysis must run on a TRANSCRIBED movie."""
+    from vpipe.workers.movie_analysis import MovieAnalysis
+
+    tenant = TenantContext(tenant_id=TenantId(str(uuid4())))
+    movie = make_transcribed_movie(tenant, duration=120.0)
+    uow = FakeUnitOfWork(tenant)
+    await uow.movies.add(movie)
+    ctx = make_ctx(uow)
+    task = make_task("movie_analysis", movie.id, tenant_id=tenant.tenant_id)
+
+    result = await MovieAnalysis().handle(task, ctx)
+
+    assert movie.status.value == "analyzed"
+    assert any(e.event_type == "movie.analyzed" for e, _ in result.events)
+
+
+async def test_movie_analysis_skips_scanned_but_not_yet_transcribed():
+    """A movie still SCANNED (transcription pending) is a no-op, not an error."""
+    from vpipe.workers.movie_analysis import MovieAnalysis
+
+    tenant = TenantContext(tenant_id=TenantId(str(uuid4())))
+    movie = make_scanned_movie(tenant, duration=120.0)   # SCANNED, not transcribed
+    uow = FakeUnitOfWork(tenant)
+    await uow.movies.add(movie)
+    ctx = make_ctx(uow)
+    task = make_task("movie_analysis", movie.id, tenant_id=tenant.tenant_id)
+
+    result = await MovieAnalysis().handle(task, ctx)
+
+    reloaded = await uow.movies.get(movie.id)
+    assert reloaded.status == MovieStatus.SCANNED        # unchanged, no transition
+    assert result.events == []
+    assert result.followups == []
+
+
 async def test_movie_analysis_idempotent_on_already_analyzed():
     from vpipe.workers.movie_analysis import MovieAnalysis
 
     tenant = TenantContext(tenant_id=TenantId(str(uuid4())))
-    movie = make_scanned_movie(tenant, duration=120.0)
+    movie = make_transcribed_movie(tenant, duration=120.0)
     movie.mark_analyzed({
         "scene_count": 2, "dominant_emotion": "joy",
         "candidate_spans": [(10.0, 25.0), (60.0, 78.0)],

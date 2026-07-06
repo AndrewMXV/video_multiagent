@@ -5,6 +5,9 @@ from vpipe.core.ports.workflow import WorkflowStatus
 
 async def test_crash_between_commit_and_ack_is_idempotent(slice_env, monkeypatch):
     env = slice_env
+    # Seed the source object so the pipeline can run start-to-finish before the
+    # injected crash (library_scanner/transcription storage.get the source).
+    await env.put_source_object("media", "library/crash-test.mp4", b"FAKE-VIDEO")
     # Fail queue.ack exactly once, for the clip_discovery task, AFTER the runner has
     # already committed clips + outbox + processed-marker but BEFORE the ack lands.
     env.inject_ack_crash(monkeypatch, worker="clip_discovery")

@@ -22,12 +22,13 @@ if TYPE_CHECKING:  # pragma: no cover - typing only, avoids context/sqlalchemy i
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from vpipe.contexts.clips.domain import Clip
-    from vpipe.contexts.movies.domain import Movie
+    from vpipe.contexts.movies.domain import Movie, TranscriptRecord
 
 __all__ = [
     "Repository",
     "MovieRepository",
     "ClipRepository",
+    "TranscriptRepository",
     "ProcessedTaskRepository",
     "UnitOfWork",
 ]
@@ -71,6 +72,19 @@ class ClipRepository(Repository["Clip"], Protocol):
 
 
 @runtime_checkable
+class TranscriptRepository(Protocol):
+    """Transcript record repository (one per movie, per tenant)."""
+
+    async def add(self, rec: TranscriptRecord) -> TranscriptRecord:
+        """Persist a new transcript record, stamping tenant_id from the UoW scope."""
+        ...
+
+    async def get_for_movie(self, movie_id: UUID) -> TranscriptRecord | None:
+        """Load the tenant's transcript record for a movie; None if absent."""
+        ...
+
+
+@runtime_checkable
 class ProcessedTaskRepository(Protocol):
     """Dedup marker store used by the WorkerRunner for effectively-once effects."""
 
@@ -94,6 +108,7 @@ class UnitOfWork(Protocol):
     tenant: TenantContext
     movies: MovieRepository
     clips: ClipRepository
+    transcripts: TranscriptRepository
     processed_tasks: ProcessedTaskRepository
 
     @property

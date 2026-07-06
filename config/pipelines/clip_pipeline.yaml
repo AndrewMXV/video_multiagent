@@ -6,6 +6,10 @@ stages:
     worker: library_scanner
     on_event: movie.scanned
     fan_out: false
+  - name: transcribe
+    worker: transcription
+    on_event: transcript.generated
+    fan_out: false
   - name: analyze
     worker: movie_analysis
     on_event: movie.analyzed

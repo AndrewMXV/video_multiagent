@@ -18,3 +18,8 @@ storage:
   bucket: vpipe
   secure: false
   region: us-east-1
+video:
+  provider: ffmpeg
+stt:
+  provider: openai
+  openai_model: whisper-1

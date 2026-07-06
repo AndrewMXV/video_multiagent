@@ -37,3 +37,5 @@ local.db-shm
 .vscode/
 .DS_Store
 uv.lock
+.import_linter_cache/
+.import_linter_cache

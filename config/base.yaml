@@ -12,3 +12,8 @@ storage:
   root: ./storage
   bucket: vpipe
   secure: false
+video:
+  provider: fake
+stt:
+  provider: fake
+  openai_model: whisper-1

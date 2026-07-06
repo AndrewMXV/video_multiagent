@@ -3,7 +3,9 @@
 Named only by the composition ring (`composition/`). The registry maps
 ``(kind, name) -> PluginFactory``; the resolver instantiates a provider from the
 tenant/config it was built with and wraps STORAGE providers so every ObjectRef
-key is confined to the tenant's ``t/<tenant_id>/`` key-space.
+key is confined to the tenant's ``t/<tenant_id>/`` key-space. VIDEO/STT
+providers operate on LOCAL paths (not tenant-scoped ObjectRefs), so they are
+resolved from the same registry defaults but returned unwrapped.
 """
 from __future__ import annotations
 
@@ -130,7 +132,8 @@ class ConfiguredResolver(ProviderResolver):
     ``defaults`` maps a :class:`ProviderKind` to ``(factory_name, config)``.
     ``resolve(kind, name=None)`` uses the default factory name when ``name`` is
     ``None``. Created providers are cached per ``(kind, name)``. STORAGE
-    providers are returned wrapped in :class:`TenantScopedStorage`.
+    providers are returned wrapped in :class:`TenantScopedStorage`; every other
+    kind (e.g. VIDEO/STT, which take local paths) is returned unwrapped.
     """
 
     def __init__(
