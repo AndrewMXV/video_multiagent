@@ -101,6 +101,14 @@ async def test_length_finish_reason_maps_to_llm_output_error() -> None:
         await p.complete_structured(_MSGS, schema=_Out)
 
 
+async def test_content_filter_maps_to_llm_output_error() -> None:
+    p = _provider()
+    exc = openai.ContentFilterFinishReasonError()  # installed SDK: no-arg constructor
+    p._client.chat.completions.parse = AsyncMock(side_effect=exc)  # type: ignore[method-assign]
+    with pytest.raises(LlmOutputError):
+        await p.complete_structured(_MSGS, schema=_Out)
+
+
 async def test_knob_overrides_pass_through() -> None:
     p = _provider(temperature=0.3, max_output_tokens=999)
     p._client.chat.completions.parse = AsyncMock(return_value=_completion())  # type: ignore[method-assign]

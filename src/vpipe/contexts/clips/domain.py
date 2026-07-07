@@ -13,8 +13,8 @@ from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
-from vpipe.contexts.clips.integration import ClipDiscovered
-from vpipe.core.errors import InvariantViolation
+from vpipe.contexts.clips.integration import ClipDiscovered, ClipRendered
+from vpipe.core.errors import InvalidStateTransition, InvariantViolation
 from vpipe.core.events import DomainEvent, EventMeta, make_meta
 from vpipe.core.ids import ClipId, MovieId, TenantId, new_clip_id
 
@@ -69,6 +69,8 @@ class Clip(BaseModel):
     characters: list[str] = Field(default_factory=list)
     transcript: str | None = None
     status: ClipStatus = ClipStatus.DISCOVERED
+    render_bucket: str | None = None
+    render_key: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -133,8 +135,36 @@ class Clip(BaseModel):
         clip._events.append((event, meta))
         return clip
 
+    def mark_rendered(self, *, bucket: str, key: str) -> None:
+        """Transition DISCOVERED → RENDERED, recording ``clip.rendered``."""
+        if not bucket or not key:
+            raise InvariantViolation("render ref bucket/key must be non-empty")
+        if self.status is not ClipStatus.DISCOVERED:
+            raise InvalidStateTransition(
+                f"clip {self.id}: cannot render from {self.status.value!r}"
+            )
+        self.status = ClipStatus.RENDERED
+        self.render_bucket = bucket
+        self.render_key = key
+        self.updated_at = datetime.now(UTC)
+        self._record(
+            ClipRendered(clip_id=self.id, movie_id=self.movie_id, bucket=bucket, key=key)
+        )
+
     def pull_events(self) -> list[tuple[DomainEvent, EventMeta]]:
         """Return and clear the buffered domain events (drained exactly once)."""
         drained = list(self._events)
         self._events.clear()
         return drained
+
+    def _record(self, event: DomainEvent) -> None:
+        # Build meta through make_meta so every event on this run shares one
+        # correlation_id (D3) — NEVER `correlation_id=uuid4()` inline.
+        meta = make_meta(
+            event_type=event.event_type,
+            tenant_id=self.tenant_id,
+            aggregate_id=self.id,
+            producer=_PRODUCER,
+            schema_version=getattr(event, "schema_version", 1),
+        )
+        self._events.append((event, meta))

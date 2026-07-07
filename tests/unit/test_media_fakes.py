@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from vpipe.core.ports.plugins import ProviderKind
+from vpipe.core.ports.video import RenderProfile
 from vpipe.plugins.stt_fake import FakeSttFactory, FakeSttProvider
 from vpipe.plugins.video_fake import FakeVideoFactory, FakeVideoProcessor
 
@@ -26,6 +27,23 @@ async def test_fake_stt_is_deterministic(tmp_path: Path) -> None:
     b = await s.transcribe(tmp_path / "a.mp3")
     assert a == b
     assert a.language == "en" and len(a.segments) >= 1 and a.text
+
+
+@pytest.mark.asyncio
+async def test_fake_render_clip_writes_distinct_bytes(tmp_path: Path) -> None:
+    v = FakeVideoProcessor()
+    a, b = tmp_path / "a.mp4", tmp_path / "b.mp4"
+    await v.render_clip(tmp_path / "src.mp4", a, start=0.0, end=16.0, profile=RenderProfile())
+    await v.render_clip(tmp_path / "src.mp4", b, start=30.0, end=48.0, profile=RenderProfile())
+    assert a.read_bytes() and b.read_bytes()
+    assert a.read_bytes() != b.read_bytes()  # content varies by (start, end)
+
+
+def test_render_profile_defaults_are_shorts_baseline() -> None:
+    p = RenderProfile()
+    assert (p.width, p.height, p.video_codec, p.crf) == (1080, 1920, "libx264", 23)
+    with pytest.raises((AttributeError, TypeError)):
+        p.width = 720  # type: ignore[misc]
 
 
 def test_factories_declare_kind_and_name() -> None:

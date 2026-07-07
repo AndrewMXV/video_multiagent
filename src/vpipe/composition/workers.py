@@ -23,6 +23,7 @@ from vpipe.workers.clip_discovery import ClipDiscovery
 from vpipe.workers.library_scanner import LibraryScanner
 from vpipe.workers.movie_analysis import MovieAnalysis
 from vpipe.workers.transcription import Transcription
+from vpipe.workers.video_cutter import VideoCutter
 
 _log = get_logger("vpipe.composition.workers")
 
@@ -44,6 +45,7 @@ def build_worker_registry(container: AppContainer) -> dict[str, Worker]:
             max_input_tokens=container.settings.llm.max_input_tokens,
         ),
         ClipDiscovery(),
+        VideoCutter(),
     ]
     return {worker.task_type: worker for worker in workers}
 

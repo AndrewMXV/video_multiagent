@@ -18,12 +18,20 @@ from pydantic import BaseModel
 from vpipe.core.errors import RetryableError
 from vpipe.core.observability import get_logger
 from vpipe.core.ports.plugins import PluginFactory, ProviderKind
-from vpipe.core.ports.video import MediaInfo, VideoProcessor
+from vpipe.core.ports.video import MediaInfo, RenderProfile, VideoProcessor
 
 _logger = get_logger(__name__)
 
 _PROBE_TIMEOUT_S = 30.0
 _EXTRACT_TIMEOUT_S = 600.0
+_RENDER_TIMEOUT_S = 600.0
+
+_BLURPAD = (
+    "[0:v]scale={w}:{h}:force_original_aspect_ratio=increase,"
+    "crop={w}:{h},boxblur=20[bg];"
+    "[0:v]scale={w}:{h}:force_original_aspect_ratio=decrease[fg];"
+    "[bg][fg]overlay=(W-w)/2:(H-h)/2"
+)
 
 
 class _FfmpegVideoConfig(BaseModel):
@@ -63,9 +71,11 @@ class FfmpegVideoProcessor(VideoProcessor):
         *,
         probe_timeout_s: float = _PROBE_TIMEOUT_S,
         extract_timeout_s: float = _EXTRACT_TIMEOUT_S,
+        render_timeout_s: float = _RENDER_TIMEOUT_S,
     ) -> None:
         self._probe_timeout_s = probe_timeout_s
         self._extract_timeout_s = extract_timeout_s
+        self._render_timeout_s = render_timeout_s
 
     async def probe(self, path: Path) -> MediaInfo:
         argv = [
@@ -108,6 +118,29 @@ class FfmpegVideoProcessor(VideoProcessor):
         if code != 0:
             raise RuntimeError(
                 f"ffmpeg exited {code} extracting audio from {src}: "
+                f"{stderr.decode(errors='replace')}"
+            )
+
+    async def render_clip(
+        self, src: Path, dst: Path, *, start: float, end: float, profile: RenderProfile
+    ) -> None:
+        info = await self.probe(src)
+        argv = [
+            "ffmpeg", "-y", "-ss", f"{start:.3f}", "-to", f"{end:.3f}", "-i", str(src),
+            "-filter_complex", _BLURPAD.format(w=profile.width, h=profile.height),
+            "-c:v", profile.video_codec, "-crf", str(profile.crf), "-preset", profile.preset,
+        ]
+        if info.has_audio:
+            argv += ["-c:a", profile.audio_codec]
+        else:
+            argv += ["-an"]
+        if profile.faststart:
+            argv += ["-movflags", "+faststart"]
+        argv.append(str(dst))
+        code, _stdout, stderr = await _run_subprocess(argv, timeout_s=self._render_timeout_s)
+        if code != 0:
+            raise RuntimeError(
+                f"ffmpeg exited {code} rendering clip from {src}: "
                 f"{stderr.decode(errors='replace')}"
             )
 

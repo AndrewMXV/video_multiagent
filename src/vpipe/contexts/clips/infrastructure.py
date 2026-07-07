@@ -36,6 +36,8 @@ class ClipORM(Base, TenantMixin, TimestampMixin):
     status: Mapped[str] = mapped_column(
         String(32), default=ClipStatus.DISCOVERED.value, nullable=False
     )
+    render_bucket: Mapped[str | None] = mapped_column(String, nullable=True)
+    render_key: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
 def _to_orm(clip: Clip) -> ClipORM:
@@ -52,6 +54,8 @@ def _to_orm(clip: Clip) -> ClipORM:
         characters=list(clip.characters),
         transcript=clip.transcript,
         status=clip.status.value,
+        render_bucket=clip.render_bucket,
+        render_key=clip.render_key,
         created_at=clip.created_at,
         updated_at=clip.updated_at,
     )
@@ -71,6 +75,8 @@ def _to_domain(orm: ClipORM) -> Clip:
         characters=list(orm.characters or []),
         transcript=orm.transcript,
         status=ClipStatus(orm.status),
+        render_bucket=orm.render_bucket,
+        render_key=orm.render_key,
         created_at=orm.created_at,
         updated_at=orm.updated_at,
     )
@@ -123,6 +129,8 @@ class SqlAlchemyClipRepository:
         orm.characters = list(entity.characters)
         orm.transcript = entity.transcript
         orm.status = entity.status.value
+        orm.render_bucket = entity.render_bucket
+        orm.render_key = entity.render_key
         orm.updated_at = entity.updated_at
         await self._session.flush()
         return entity

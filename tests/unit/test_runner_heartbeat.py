@@ -98,16 +98,19 @@ class FakeQueue(TaskQueue):
         extend_raises: Exception | None = None,
         extend_raises_once: bool = False,
         ack_raises: Exception | None = None,
+        nack_raises: Exception | None = None,
     ) -> None:
         self._leased = list(leased)
         self.enqueued: list[TaskSpec] = []
         self.acked: list[tuple] = []
         self.nacked: list[dict] = []
+        self.nack_calls = 0
         self.extend_calls: list[tuple] = []
         self.extends_after_ack = False
         self._extend_raises = extend_raises
         self._extend_raises_once = extend_raises_once
         self._ack_raises = ack_raises
+        self._nack_raises = nack_raises
 
     async def enqueue(self, spec: TaskSpec, *, uow: object | None = None) -> object:
         self.enqueued.append(spec)
@@ -126,6 +129,9 @@ class FakeQueue(TaskQueue):
 
     async def nack(self, task_id: object, lease_token: object, *,
                    error: str, retry_in: timedelta | None) -> None:
+        self.nack_calls += 1
+        if self._nack_raises is not None:
+            raise self._nack_raises
         self.nacked.append(
             {"task_id": task_id, "lease_token": lease_token,
              "error": error, "retry_in": retry_in}
@@ -172,6 +178,7 @@ def runner_env():
         extend_raises: Exception | None = None,
         extend_raises_once: bool = False,
         ack_raises: Exception | None = None,
+        nack_raises: Exception | None = None,
         already_processed: bool = False,
     ) -> _Env:
         leased = _leased()
@@ -180,6 +187,7 @@ def runner_env():
             extend_raises=extend_raises,
             extend_raises_once=extend_raises_once,
             ack_raises=ack_raises,
+            nack_raises=nack_raises,
         )
         processed = FakeProcessedTasks(
             seen_keys={leased.idempotency_key} if already_processed else None
@@ -228,6 +236,20 @@ async def test_ack_fenced_after_lost_lease_does_not_crash_run_once(runner_env) -
     env = runner_env(worker=_SlowWorker(), ack_raises=InvariantViolation("stale"))
     await env.runner.run_once()                  # pre-existing bug: this used to propagate
     assert env.uow.committed
+
+
+async def test_fenced_nack_is_caught_and_loop_survives(runner_env) -> None:
+    """A stale-token nack after a terminal failure must be logged, not crash the loop."""
+    class _Fails:
+        task_type = "w"
+
+        async def handle(self, task, ctx):  # noqa: ANN001
+            raise RuntimeError("boom")
+
+    env = runner_env(worker=_Fails(), nack_raises=InvariantViolation("stale"))
+    await env.runner.run_once()                  # must NOT raise (fenced-nack wrapper)
+    assert env.queue.nack_calls == 1
+    assert env.queue.nacked == []                 # raised before recording, per fake contract
 
 
 async def test_transient_extend_error_keeps_beating(runner_env) -> None:

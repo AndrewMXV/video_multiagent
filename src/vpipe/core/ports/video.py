@@ -21,6 +21,19 @@ class MediaInfo:
     audio_codec: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class RenderProfile:
+    """Fixed Shorts baseline; becomes per-channel config in a later increment."""
+
+    width: int = 1080
+    height: int = 1920
+    video_codec: str = "libx264"
+    audio_codec: str = "aac"
+    crf: int = 23
+    preset: str = "veryfast"
+    faststart: bool = True
+
+
 class VideoProcessor(ABC):
     """Extracts information and audio from a media file on the local filesystem."""
 
@@ -31,3 +44,9 @@ class VideoProcessor(ABC):
     @abstractmethod
     async def extract_audio(self, src: Path, dst: Path, *, fmt: str = "mp3") -> None:
         """Extract the audio track of ``src`` into ``dst`` in ``fmt``."""
+
+    @abstractmethod
+    async def render_clip(
+        self, src: Path, dst: Path, *, start: float, end: float, profile: RenderProfile
+    ) -> None:
+        """Cut ``[start, end]`` from ``src`` and render a vertical blur-pad clip to ``dst``."""

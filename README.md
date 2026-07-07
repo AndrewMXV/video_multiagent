@@ -10,10 +10,10 @@ control plane, a multi-tenant schema, and a config-driven `PipelineConfig` —
 plus **one thin vertical slice** wired end-to-end through it:
 
 ```
-MovieAdded → LibraryScanner → Transcription → MovieAnalysis (LLM) → ClipDiscovery → ClipDiscovered
+MovieAdded → LibraryScanner → Transcription → MovieAnalysis (LLM) → ClipDiscovery → clip.discovered ×N → VideoCutter ×N → clip.rendered
 ```
 
-Only 4 of the eventual ~18 workers exist — every external capability sits
+Only 5 of the eventual ~18 workers exist — every external capability sits
 behind a port (`core/ports/`), so the remaining workers and providers drop in
 against stable seams without touching this code. The same builder
 (`build_container`) wires the FastAPI app, every CLI process, and the tests —
@@ -46,7 +46,24 @@ LLM call can never be double-paid by a lease-expiry redelivery.
 > (increment 2 — transcription — adds
 > [`docs/superpowers/specs/2026-07-06-increment-2-transcription-design.md`](docs/superpowers/specs/2026-07-06-increment-2-transcription-design.md);
 > increment 3 — LLM clip discovery + lease heartbeat — adds
-> [`docs/superpowers/specs/2026-07-07-increment-3-llm-discovery-design.md`](docs/superpowers/specs/2026-07-07-increment-3-llm-discovery-design.md))
+> [`docs/superpowers/specs/2026-07-07-increment-3-llm-discovery-design.md`](docs/superpowers/specs/2026-07-07-increment-3-llm-discovery-design.md);
+> increment 4 — video render pipeline — adds
+> [`docs/superpowers/specs/2026-07-07-increment-4-video-render-design.md`](docs/superpowers/specs/2026-07-07-increment-4-video-render-design.md))
+
+**Increment 4** completes the vertical slice with the `VideoCutter` worker: when
+the discovery join completes, each collected clip fans out its own render task
+to `VideoCutter`, which downloads the source movie, cuts the clip's
+`[start_time, end_time)` span, and renders it as a vertical 9:16 blur-pad
+H.264 video (fixed 1080×1920 `RenderProfile`) behind the same `VideoProcessor`
+port, uploading the rendered clip to `renders/{clip_id}.mp4` in tenant storage.
+The `VideoProcessor` port ships both a fake adapter (CI default, deterministic canned bytes)
+and a realistic FFmpeg adapter (real `ffmpeg`/`ffprobe` subprocesses), selected
+the same way as every other seam. The first real fan-out: workflow now
+dispatches one task per clip (reducer + `fan_out_from_join` in the
+`clip_pipeline`), with crash-injection proving idempotency and exact-once
+semantics per clip, and a terminal render failure (DEAD posture) dead-lettering
+that clip's task while leaving the workflow RUNNING — workflow-level failure
+policy (coordinated cleanup/retry) is a later increment.
 
 ---
 
@@ -100,8 +117,9 @@ vpipe run-relay                      # OutboxRelay: publishes staged outbox rows
 vpipe run-engine                     # subscribes the workflow engine to the bus, advances state
 vpipe run-worker library_scanner     # probes the source via the VIDEO port, emits movie.scanned
 vpipe run-worker transcription       # extracts audio + transcribes (VIDEO+STT), emits transcript.generated
-vpipe run-worker movie_analysis      # stub analysis, emits movie.analyzed
+vpipe run-worker movie_analysis      # LLM clip discovery over the transcript, emits movie.analyzed
 vpipe run-worker clip_discovery      # discovers clips per candidate span, emits clip.discovered
+vpipe run-worker video_cutter        # renders clip spans as vertical 9:16 videos, emits clip.rendered
 ```
 
 Finally, serve the API in another terminal:
@@ -176,6 +194,7 @@ vpipe run-worker library_scanner
 vpipe run-worker transcription
 vpipe run-worker movie_analysis
 vpipe run-worker clip_discovery
+vpipe run-worker video_cutter
 uvicorn vpipe.interfaces.main:app
 ```
 
@@ -286,12 +305,26 @@ workers:
   `handle_timeout_s` — so a slow-but-legitimate (already-paid) LLM call is
   never mistaken for a dead worker and double-processed by a redelivery.
 
+### Failure semantics: DEAD-render (increment 4)
+
+A **terminal render failure** (e.g., ffmpeg subprocess error, invalid
+`RenderProfile`, corrupted source media) in the `VideoCutter` worker triggers
+the **DEAD-render** posture: the task is immediately dead-lettered on the first
+attempt (no retries), the affected **clip's task becomes `FAILED`** and is
+recorded in the task store, **but the workflow instance remains `RUNNING`** —
+other clips render normally and the workflow is not blocked. This is
+intentional: a single corrupted clip should not halt the entire video's
+processing. Workflow-level failure policy (how to handle N clips rendered,
+M clips dead-lettered, and when to move from RUNNING to FAILED/COMPLETED) is a
+later increment's responsibility; for now, RUNNING means "at least one clip
+advanced" and tasks record all terminal failures for audit and replay.
+
 ---
 
 ## Tests
 
 ```bash
-# whole suite (291 passed, 7 skipped as of this increment — see below)
+# whole suite (310 passed, 8 skipped as of this increment — see below)
 .venv/bin/python -m pytest -q
 
 # by tier
@@ -317,9 +350,9 @@ OPENAI_API_KEY=sk-... VPIPE_OPENAI=1 .venv/bin/python -m pytest tests/integratio
 ```
 
 Running just `pytest -q` (no Docker, no `VPIPE_FFMPEG`/`VPIPE_OPENAI`) reports
-`291 passed, 7 skipped` — 4 skips are the Postgres/Redis/MinIO cases in
+`310 passed, 8 skipped` — 4 skips are the Postgres/Redis/MinIO cases in
 `tests/integration/test_docker_adapters.py` (`VPIPE_DOCKER=1` + compose stack
-up), and 3 are the ffmpeg/OpenAI-STT/OpenAI-LLM cases in
+up), and 4 are the ffmpeg/OpenAI-STT/OpenAI-LLM cases in
 `tests/integration/test_media_real.py` and `tests/integration/test_llm_real.py`
 above (`VPIPE_OPENAI=1` gates BOTH the STT and LLM real-adapter tests, off the
 same `OPENAI_API_KEY`). "Passes only locally" is treated as **not done**: the
@@ -411,7 +444,7 @@ vpipe migrate && vpipe seed
 .venv/bin/python -m pytest -q && lint-imports
 ```
 
-Current state at the close of this increment: **218 passed, 4 skipped**
+Current state at the close of the foundation increment (0+1): **218 passed, 4 skipped**
 (the 4 skips are the docker-gated adapter tests, opt in with `VPIPE_DOCKER=1`
 against a running `docker compose up -d` stack).
 
@@ -496,6 +529,39 @@ tests above — none run in the default `pytest -q`).
 Current state at the close of increment 3: **291 passed, 7 skipped** (4 are
 the docker-gated adapter tests, `VPIPE_DOCKER=1`; 3 are the ffmpeg/OpenAI-STT/
 OpenAI-LLM gated tests above — none run in the default `pytest -q`).
+
+---
+
+## Definition of done — increment 4, video render pipeline (design spec §8)
+
+- [x] `VideoProcessor.render_clip` (behind the same port as probe + extract_audio);
+      `RenderProfile` with fixed 1080×1920 H.264 baseline (`libx264`, `aac`,
+      `crf=23`, `preset=veryfast`, `faststart=true`); fake adapter (CI default,
+      deterministic canned bytes) + real FFmpeg adapter (real `ffmpeg`
+      subprocesses); gated real ffprobe test RUN (`VPIPE_FFMPEG=1`).
+- [x] `Clip.mark_rendered` + `ClipRendered(clip_id, movie_id, bucket, key)` event;
+      render columns (`render_bucket`, `render_key`) + migration
+      `0003_clip_render_ref.py` + `ClipStatus.RENDERED`; drift-guard green.
+- [x] Pipeline reducer join-advance + `fan_out_from_join` in reducer logic +
+      zero-count composition guard (pre-existing deadlock closed by inc-3 fix);
+      first real fan-out (one task per clip), gated by entity_type in
+      clip_pipeline.yaml.
+- [x] `VideoCutter` worker: idempotent (status guard on clip.RENDERED), pure,
+      heartbeat-covered; registered; render stage in clip_pipeline.yaml
+      (config-only); download/cut/render/upload atomic wrt failure (tempdir).
+- [x] E2E: 2 clips rendered with real objects at `renders/{clip_id}.mp4`, same
+      result shape (pipeline → 2×clip.rendered → COMPLETED), crash-injection
+      exactly-once per clip, zero-span unaffected, DEAD-render isolation
+      proven (one clip's terminal render failure DLQs that clip's task; other
+      clips render; workflow stays RUNNING).
+- [x] `lint-imports` passes with zero `ignore_imports` (entity-specific repos
+      now live in contexts, not core); tests green; inc-3 nits closed. README
+      updated (pipeline diagram, increment 4 section, worker list, test counts,
+      failure-semantics); this increment closes the full vertical slice.
+
+Current state at the close of increment 4: **310 passed, 8 skipped** (4 are
+the docker-gated adapter tests, `VPIPE_DOCKER=1`; 4 are the ffmpeg/OpenAI-STT/
+OpenAI-LLM gated tests — none run in the default `pytest -q`).
 
 ---
 

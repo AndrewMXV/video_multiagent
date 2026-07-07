@@ -11,10 +11,12 @@ from vpipe.contexts.movies.analysis import (
     ClipRules,
     ClipSelection,
     build_discovery_prompt,
+    estimate_tokens,
     guard_prompt_size,
     validate_candidates,
 )
 from vpipe.core.errors import InvariantViolation
+from vpipe.core.ports.llm import LlmMessage
 from vpipe.core.ports.stt import TranscriptSegment
 
 _RULES = ClipRules()   # 15/60/8
@@ -96,6 +98,11 @@ def test_prompt_renders_segments_and_rules() -> None:
     )
     assert msgs[0].role == "system" and "15" in msgs[0].content and "60" in msgs[0].content
     assert "[0.0-10.0] alpha" in msgs[1].content and "[20.0-30.0] charlie" in msgs[1].content
+
+
+def test_estimate_tokens_is_chars_over_four() -> None:
+    msgs = [LlmMessage(role="system", content="a" * 8), LlmMessage(role="user", content="b" * 9)]
+    assert estimate_tokens(msgs) == (8 + 9) // 4
 
 
 def test_guard_prompt_size() -> None:

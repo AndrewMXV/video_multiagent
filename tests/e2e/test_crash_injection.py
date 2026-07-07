@@ -1,4 +1,5 @@
 """Crash between commit and ack must be a no-op on redelivery (processed_tasks dedup)."""
+from vpipe.contexts.clips.domain import ClipStatus
 from vpipe.core.ports.task_queue import TaskStatus
 from vpipe.core.ports.workflow import WorkflowStatus
 
@@ -39,6 +40,14 @@ async def test_crash_between_commit_and_ack_is_idempotent(slice_env, monkeypatch
     assert [(c.start_time, c.end_time) for c in clips] == [(0.0, 16.0), (30.0, 48.0)]
     assert clips[0].viral_score == 0.9 and clips[0].emotion == "joy"
     assert clips[1].viral_score == 0.7 and clips[1].emotion == "surprise"
+
+    # The clip_discovery redelivery dedup did not stall the render join: both
+    # clips rendered through, and the render fan-out produced EXACTLY two objects
+    # -- one per clip, never a duplicate render on any redelivery.
+    assert all(c.status is ClipStatus.RENDERED for c in clips)
+    render_keys = env.render_object_keys()
+    assert render_keys == sorted(f"{c.id}.mp4" for c in clips)
+    assert len(render_keys) == 2
 
     # The redelivered clip_discovery task is acked on the dedup path -> all SUCCEEDED.
     statuses = await env.task_statuses()

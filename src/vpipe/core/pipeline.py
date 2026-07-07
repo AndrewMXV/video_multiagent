@@ -14,7 +14,7 @@ from pathlib import Path
 from uuid import UUID
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from vpipe.core.errors import InvariantViolation
 from vpipe.core.observability import get_logger
@@ -40,6 +40,8 @@ class PipelineStage(BaseModel):
     on_event: str  # the result event that completes this stage
     fan_out: bool = False
     join_count_from: str | None = None  # D4: list key in the PRIOR stage's payload
+    fan_out_from_join: bool = False  # D4: dispatch one task per id from the PRIOR join
+    entity_type: str | None = None  # overrides state["entity_type"] when fan_out_from_join
 
 
 class PipelineConfig(BaseModel):
@@ -50,6 +52,18 @@ class PipelineConfig(BaseModel):
     name: str
     trigger_event: str
     stages: list[PipelineStage] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _check_fan_out_from_join_adjacency(self) -> PipelineConfig:
+        for i, stage in enumerate(self.stages):
+            if stage.fan_out_from_join and (
+                i == 0 or self.stages[i - 1].join_count_from is None
+            ):
+                raise InvariantViolation(
+                    f"stage {stage.name!r} has fan_out_from_join=True but is not "
+                    "immediately preceded by a stage with join_count_from"
+                )
+        return self
 
 
 def _first_list(payload: dict) -> list:
@@ -103,6 +117,31 @@ def build_reducer(config: PipelineConfig) -> Reducer:
         state[_PENDING] = 1
         return [DispatchTask(spec=TaskSpec(**base, payload=dict(payload)))]
 
+    def _finish_join(state: dict, index: int, join_ids: list) -> list[Command]:
+        """A join reached its count: advance into a fan_out_from_join stage, or complete."""
+        next_index = index + 1
+        if next_index < len(stages) and stages[next_index].fan_out_from_join:
+            nxt = stages[next_index]
+            state[_STAGE_INDEX] = next_index
+            state[_JOIN_EXPECTED] = len(join_ids)
+            state[_JOIN_IDS] = []
+            base_entity_type = nxt.entity_type or state["entity_type"]
+            return [
+                DispatchTask(
+                    spec=TaskSpec(
+                        tenant_id=UUID(str(state["tenant_id"])),
+                        worker=nxt.worker,
+                        entity_type=base_entity_type,
+                        entity_id=str(item_id),
+                        workflow_id=state.get("workflow_id"),
+                        payload={},
+                    )
+                )
+                for item_id in join_ids
+            ]
+        state[_STAGE_INDEX] = len(stages)
+        return [Complete(result={"clip_ids": join_ids})]
+
     def reduce(state: dict, event_type: str, payload: dict) -> list[Command]:
         index = int(state.get(_STAGE_INDEX, -1))
         # 1. Not started yet: only the trigger event starts stage 0.
@@ -123,8 +162,16 @@ def build_reducer(config: PipelineConfig) -> Reducer:
             join_ids.append(payload["clip_id"])
             state[_JOIN_IDS] = join_ids
             if len(join_ids) >= int(state.get(_JOIN_EXPECTED, 0)):
-                state[_STAGE_INDEX] = index + 1
-                return [Complete(result={"clip_ids": join_ids})]
+                return _finish_join(state, index, join_ids)
+            return []
+        # 4a'. A fan_out_from_join stage (a join fed by a prior join-advance)
+        # collects ids the same way, then advances again or completes.
+        if current.fan_out_from_join:
+            join_ids = list(state.get(_JOIN_IDS, []))
+            join_ids.append(payload["clip_id"])
+            state[_JOIN_IDS] = join_ids
+            if len(join_ids) >= int(state.get(_JOIN_EXPECTED, 0)):
+                return _finish_join(state, index, join_ids)
             return []
         # 4b. A fan-out stage advances only once every branch has reported.
         if current.fan_out:

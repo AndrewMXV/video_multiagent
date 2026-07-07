@@ -7,7 +7,7 @@ from typing import ClassVar
 from pydantic import BaseModel
 
 from vpipe.core.ports.plugins import PluginFactory, ProviderKind
-from vpipe.core.ports.video import MediaInfo, VideoProcessor
+from vpipe.core.ports.video import MediaInfo, RenderProfile, VideoProcessor
 
 _STUB_DURATION = 90.0
 _FAKE_AUDIO = b"FAKE-AUDIO-BYTES"
@@ -23,6 +23,11 @@ class FakeVideoProcessor(VideoProcessor):
 
     async def extract_audio(self, src: Path, dst: Path, *, fmt: str = "mp3") -> None:  # noqa: ARG002
         dst.write_bytes(_FAKE_AUDIO)  # noqa: ASYNC240
+
+    async def render_clip(
+        self, src: Path, dst: Path, *, start: float, end: float, profile: RenderProfile
+    ) -> None:  # noqa: ARG002 - deterministic stub
+        dst.write_bytes(f"FAKE-RENDER-{start:.3f}-{end:.3f}".encode())  # noqa: ASYNC240
 
 
 class FakeVideoFactory(PluginFactory):

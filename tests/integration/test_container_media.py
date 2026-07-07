@@ -36,7 +36,22 @@ def test_clip_pipeline_has_transcription_stage() -> None:
     from vpipe.core.pipeline import load_pipeline
     cfg = load_pipeline("config/pipelines/clip_pipeline.yaml")
     stages = [s.worker for s in cfg.stages]
-    assert stages == ["library_scanner", "transcription", "movie_analysis", "clip_discovery"]
+    assert stages == [
+        "library_scanner",
+        "transcription",
+        "movie_analysis",
+        "clip_discovery",
+        "video_cutter",
+    ]
     # transcription advances on transcript.generated
     tr = next(s for s in cfg.stages if s.worker == "transcription")
     assert tr.on_event == "transcript.generated"
+
+
+def test_clip_pipeline_has_render_stage() -> None:
+    from vpipe.core.pipeline import load_pipeline
+    cfg = load_pipeline("config/pipelines/clip_pipeline.yaml")
+    render = next(s for s in cfg.stages if s.worker == "video_cutter")
+    assert render.on_event == "clip.rendered"
+    assert render.fan_out_from_join is True
+    assert render.entity_type == "clip"

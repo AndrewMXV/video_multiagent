@@ -25,3 +25,15 @@ class ClipDiscovered(DomainEvent):
     viral_score: float | None = None
     emotion: str | None = None
     transcript: str | None = None
+
+
+@register
+class ClipRendered(DomainEvent):
+    """A clip was rendered to its final storage location."""
+
+    event_type: ClassVar[str] = "clip.rendered"
+
+    clip_id: UUID
+    movie_id: UUID
+    bucket: str
+    key: str

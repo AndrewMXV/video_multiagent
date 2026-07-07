@@ -28,7 +28,9 @@ async def test_slice_movie_to_clips_end_to_end(slice_env):
 
     state = await env.pump(workflow_id, max_iterations=30)
 
-    # workflow reached the terminal Complete with the two clip ids (D4 join)
+    # workflow reached the terminal Complete with the two clip ids. Completion now
+    # happens at the RENDER join (the fan_out_from_join stage), not at discovery --
+    # the result shape is unchanged: still exactly the two clip ids.
     assert state.status is WorkflowStatus.COMPLETED, state
     assert len(state.result["clip_ids"]) == 2
 
@@ -46,20 +48,41 @@ async def test_slice_movie_to_clips_end_to_end(slice_env):
     # -> DiscoverClips -> Clip persistence, unmangled).
     clips = sorted(await env.list_clips(movie_id), key=lambda c: c.start_time)
     assert len(clips) == 2
-    assert all(c.status is ClipStatus.DISCOVERED for c in clips)
+    # The render join carried both clips all the way to RENDERED (not DISCOVERED).
+    assert all(c.status is ClipStatus.RENDERED for c in clips)
     assert [(c.start_time, c.end_time) for c in clips] == [(0.0, 16.0), (30.0, 48.0)]
     assert clips[0].viral_score == 0.9 and clips[0].emotion == "joy"
     assert clips[0].transcript == "This is a fake transcript. It is deterministic for tests."
     assert clips[1].viral_score == 0.7 and clips[1].emotion == "surprise"
     assert clips[1].transcript is None  # no overlapping segments -> excerpt "" -> None
 
+    # Each clip's span was really rendered to a real object in tenant-scoped
+    # storage: the VideoCutter uploaded renders/{clip_id}.mp4 to the media bucket
+    # carrying FakeVideoProcessor's distinct per-span canned bytes, and the clip
+    # aggregate records that exact object key.
+    for clip in clips:
+        key = f"renders/{clip.id}.mp4"
+        assert clip.render_bucket == "media"
+        assert clip.render_key == key
+        expected = f"FAKE-RENDER-{clip.start_time:.3f}-{clip.end_time:.3f}".encode()
+        assert await env.get_object("media", key) == expected
+    obj0 = await env.get_object("media", f"renders/{clips[0].id}.mp4")
+    obj1 = await env.get_object("media", f"renders/{clips[1].id}.mp4")
+    assert obj0 == b"FAKE-RENDER-0.000-16.000"
+    assert obj1 == b"FAKE-RENDER-30.000-48.000"
+
     # movie.analyzed v2 observability landed on the aggregate (movie.meta).
     assert movie.meta["analysis"]["reasons"]
 
-    # every dispatched task succeeded (commit-before-ack, no DLQ)
+    # every dispatched task succeeded (commit-before-ack, no DLQ). The SUCCEEDED
+    # set now includes the TWO video_cutter render tasks (one per discovered clip).
     statuses = await env.task_statuses()
-    assert len(statuses) >= 4  # library_scanner, transcription, movie_analysis, clip_discovery
+    # library_scanner, transcription, movie_analysis, clip_discovery, 2x video_cutter
+    assert len(statuses) >= 6
     assert all(s is TaskStatus.SUCCEEDED for s in statuses), statuses
+    cutter_tasks = await env.tasks_for("video_cutter")
+    assert len(cutter_tasks) == 2
+    assert all(t.status is TaskStatus.SUCCEEDED for t in cutter_tasks), cutter_tasks
 
     # D3: exactly ONE correlation_id threads every outbox row of the run
     # (movie.added, movie.scanned, transcript.generated, movie.analyzed, 2x clip.discovered).

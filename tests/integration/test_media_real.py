@@ -37,6 +37,29 @@ async def test_ffmpeg_probe_and_extract(tmp_path) -> None:
     assert out.exists() and out.stat().st_size > 0
 
 
+@ffmpeg_only
+async def test_ffmpeg_render_clip_produces_916_h264(tmp_path) -> None:
+    from vpipe.core.ports.video import RenderProfile
+    from vpipe.plugins.video_ffmpeg import FfmpegVideoProcessor
+    v = FfmpegVideoProcessor()
+    out = tmp_path / "short.mp4"
+    await v.render_clip(_FIX / "sample.mp4", out, start=0.25, end=1.75, profile=RenderProfile())
+    assert out.stat().st_size > 0
+    info = await v.probe(out)  # ffprobe the OUTPUT
+    assert abs(info.duration - 1.5) < 0.35  # ≈ end - start (container/keyframe tolerance)
+    # dimensions via a raw ffprobe stream query:
+    import asyncio as _a
+    import json as _json
+    proc = await _a.create_subprocess_exec(
+        "ffprobe", "-v", "quiet", "-print_format", "json", "-show_streams", str(out),
+        stdout=_a.subprocess.PIPE)
+    raw, _ = await proc.communicate()
+    streams = _json.loads(raw)["streams"]
+    video = next(s for s in streams if s["codec_type"] == "video")
+    assert (video["width"], video["height"]) == (1080, 1920)
+    assert video["codec_name"] == "h264"
+
+
 @openai_only
 async def test_openai_transcribes_sample(tmp_path) -> None:
     from vpipe.core.config import load_settings

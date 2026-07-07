@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
+from vpipe.core.errors import InvariantViolation
 from vpipe.core.pipeline import (
     PipelineConfig,
     PipelineStage,
@@ -252,3 +255,114 @@ stages:
     assert len(cmds) == 1
     assert isinstance(cmds[0], DispatchTask)
     assert cmds[0].spec.worker == "library_scanner"
+
+
+# --- join-advance into fan_out_from_join (render-style second join) --------
+
+
+def _render_config() -> PipelineConfig:
+    return PipelineConfig(
+        name="render_pipeline",
+        trigger_event="movie.added",
+        stages=[
+            PipelineStage(
+                name="analyze", worker="movie_analysis", on_event="movie.analyzed"
+            ),
+            PipelineStage(
+                name="discover",
+                worker="clip_discovery",
+                on_event="clip.discovered",
+                join_count_from="candidate_spans",
+            ),
+            PipelineStage(
+                name="render",
+                worker="video_cutter",
+                on_event="clip.rendered",
+                fan_out_from_join=True,
+                entity_type="clip",
+            ),
+        ],
+    )
+
+
+def _started_state() -> dict:
+    """Trigger fired, advanced through analyze into discover, _join_expected=2."""
+    reduce = build_reducer(_render_config())
+    state = _state()
+    reduce(state, "movie.added", {"movie_id": "abc"})
+    reduce(
+        state,
+        "movie.analyzed",
+        {"movie_id": "abc", "candidate_spans": [[10.0, 25.0], [60.0, 78.0]]},
+    )
+    return state
+
+
+def _state_in_render_stage(expected: int = 2) -> dict:
+    """Discover join has already advanced into the render (fan_out_from_join) stage."""
+    state = _started_state()
+    reduce = build_reducer(_render_config())
+    for i in range(expected):
+        reduce(state, "clip.discovered", {"clip_id": f"c{i + 1}", "movie_id": "abc"})
+    return state
+
+
+def test_join_advances_into_fan_out_from_join_stage() -> None:
+    state = _started_state()  # trigger fired, advanced to discover, _join_expected=2
+    reduce = build_reducer(_render_config())
+    # feed both clip.discovered events:
+    assert reduce(state, "clip.discovered", {"clip_id": "c1", "movie_id": "abc"}) == []
+    cmds = reduce(state, "clip.discovered", {"clip_id": "c2", "movie_id": "abc"})
+    # join complete -> NOT Complete; one DispatchTask per clip id, entity_type=clip
+    assert [c.kind for c in cmds] == ["dispatch", "dispatch"]
+    assert sorted(c.spec.entity_id for c in cmds) == ["c1", "c2"]
+    assert all(c.spec.entity_type == "clip" and c.spec.worker == "video_cutter" for c in cmds)
+    assert state["_join_expected"] == 2 and state["_join_ids"] == []
+
+
+def test_render_join_completes_with_same_result_shape() -> None:
+    state = _state_in_render_stage(expected=2)
+    reduce = build_reducer(_render_config())
+    assert reduce(state, "clip.rendered", {"clip_id": "c1", "movie_id": "abc"}) == []
+    (done,) = reduce(state, "clip.rendered", {"clip_id": "c2", "movie_id": "abc"})
+    assert done.kind == "complete" and sorted(done.result["clip_ids"]) == ["c1", "c2"]
+
+
+def test_empty_discovery_join_still_completes_without_render_dispatch() -> None:
+    reduce = build_reducer(_render_config())
+    state = _state()
+    reduce(state, "movie.added", {"movie_id": "abc"})
+    # movie.analyzed with candidate_spans=[] -> Complete({"clip_ids": []}), zero dispatches
+    cmds = reduce(state, "movie.analyzed", {"movie_id": "abc", "candidate_spans": []})
+    assert len(cmds) == 1
+    assert isinstance(cmds[0], Complete)
+    assert cmds[0].result == {"clip_ids": []}
+    # terminal: nothing will ever dispatch clip.discovered/clip.rendered
+    assert reduce(state, "clip.discovered", {"clip_id": "x"}) == []
+    assert reduce(state, "clip.rendered", {"clip_id": "x"}) == []
+
+
+def _config_where_render_follows_non_join_stage() -> dict:
+    return {
+        "name": "bad_pipeline",
+        "trigger_event": "movie.added",
+        "stages": [
+            {
+                "name": "analyze",
+                "worker": "movie_analysis",
+                "on_event": "movie.analyzed",
+            },
+            {
+                "name": "render",
+                "worker": "video_cutter",
+                "on_event": "clip.rendered",
+                "fan_out_from_join": True,
+                "entity_type": "clip",
+            },
+        ],
+    }
+
+
+def test_fan_out_from_join_requires_preceding_join_stage() -> None:
+    with pytest.raises(InvariantViolation):
+        PipelineConfig.model_validate(_config_where_render_follows_non_join_stage())

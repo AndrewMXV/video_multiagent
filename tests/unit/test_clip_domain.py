@@ -6,8 +6,13 @@ from datetime import UTC, datetime
 import pytest
 
 from vpipe.contexts.clips.domain import Clip, ClipStatus, TimeRange
-from vpipe.core.errors import InvariantViolation
+from vpipe.core.errors import InvalidStateTransition, InvariantViolation
 from vpipe.core.ids import new_clip_id, new_movie_id, new_tenant_id
+
+
+def _discovered_clip() -> Clip:
+    """Build a DISCOVERED clip for mutator tests."""
+    return Clip.discover(new_tenant_id(), new_movie_id(), TimeRange(10.0, 25.0))
 
 
 @pytest.fixture(autouse=True)
@@ -93,6 +98,31 @@ def test_discover_with_transcript_sets_field_and_event() -> None:
     assert clip.transcript == "what was said"
     [(ev, _meta)] = clip.pull_events()
     assert ev.transcript == "what was said"   # event built AT construction, not stale
+
+
+def test_mark_rendered_transitions_and_records_event() -> None:
+    clip = _discovered_clip()          # file's existing helper -> status DISCOVERED
+    clip.pull_events()                 # drain discovery event
+    clip.mark_rendered(bucket="media", key=f"renders/{clip.id}.mp4")
+    assert clip.status is ClipStatus.RENDERED
+    assert clip.render_bucket == "media" and clip.render_key == f"renders/{clip.id}.mp4"
+    ((ev, meta),) = clip.pull_events()
+    assert ev.event_type == "clip.rendered"
+    assert ev.movie_id == clip.movie_id and ev.clip_id == clip.id and ev.key.endswith(".mp4")
+
+
+def test_mark_rendered_requires_discovered() -> None:
+    clip = _discovered_clip()
+    clip.mark_rendered(bucket="media", key="renders/x.mp4")
+    with pytest.raises(InvalidStateTransition):
+        clip.mark_rendered(bucket="media", key="renders/x.mp4")   # already RENDERED
+
+
+def test_mark_rendered_rejects_empty_ref_without_transitioning() -> None:
+    clip = _discovered_clip()
+    with pytest.raises(InvariantViolation):
+        clip.mark_rendered(bucket="", key="renders/x.mp4")
+    assert clip.status is ClipStatus.DISCOVERED and clip.render_key is None
 
 
 def test_discovered_clips_share_one_correlation_id() -> None:

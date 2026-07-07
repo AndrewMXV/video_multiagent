@@ -11,6 +11,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest_asyncio
@@ -142,6 +143,39 @@ class SliceEnv:
                 select(TaskORM).where(TaskORM.worker == worker)
             )
             return result.scalars().first()
+
+    async def tasks_for(self, worker: str) -> list[TaskORM]:
+        """Every task row dispatched for ``worker`` (a fan-out stage dispatches N)."""
+        async with self.container.session_factory() as session:
+            result = await session.execute(
+                select(TaskORM).where(TaskORM.worker == worker)
+            )
+            return list(result.scalars().all())
+
+    async def dead_tasks(self) -> list[TaskORM]:
+        """Every dead-lettered task row, across all workers (DLQ posture asserts)."""
+        async with self.container.session_factory() as session:
+            result = await session.execute(
+                select(TaskORM).where(TaskORM.status == TaskStatus.DEAD)
+            )
+            return list(result.scalars().all())
+
+    def render_object_keys(self) -> list[str]:
+        """The clip-id basenames of every render object in THIS tenant's storage.
+
+        Walks the local-FS storage root directly (the StorageProvider port has no
+        list capability) at ``<root>/media/t/<tenant>/renders/*.mp4`` so a test can
+        assert exactly-once rendering (no duplicate object on redelivery).
+        """
+        renders = (
+            Path(self.container.settings.storage.root)
+            / "media"
+            / f"t/{self.tenant.id}"
+            / "renders"
+        )
+        if not renders.is_dir():
+            return []
+        return sorted(p.name for p in renders.glob("*.mp4"))
 
     def _storage(self, tenant_ctx: TenantContext | None = None) -> StorageProvider:
         """Tenant-scoped storage exactly as the workers see it.

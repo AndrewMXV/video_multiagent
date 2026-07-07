@@ -19,3 +19,9 @@ stages:
     on_event: clip.discovered
     fan_out: false
     join_count_from: candidate_spans
+  - name: render
+    worker: video_cutter
+    on_event: clip.rendered
+    fan_out: false
+    fan_out_from_join: true
+    entity_type: clip

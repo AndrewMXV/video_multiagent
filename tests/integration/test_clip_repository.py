@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from vpipe.contexts.clips.domain import Clip, TimeRange
+from vpipe.contexts.clips.domain import Clip, ClipStatus, TimeRange
 from vpipe.contexts.clips.infrastructure import SqlAlchemyClipRepository
 from vpipe.contexts.movies.infrastructure import MovieORM  # FK target: creates movies table
 from vpipe.core.errors import CrossTenantAccess
@@ -111,3 +111,32 @@ async def test_update_cross_tenant_raises(session_factory) -> None:
         repo_b = SqlAlchemyClipRepository(session, TenantContext(tenant_id=tenant_b))
         with pytest.raises(CrossTenantAccess):
             await repo_b.update(clip)
+
+
+async def test_render_ref_roundtrips(session_factory) -> None:
+    tenant = new_tenant_id()
+    ctx = TenantContext(tenant_id=tenant)
+    movie_id = new_movie_id()
+    clip = Clip.discover(tenant, movie_id, TimeRange(10.0, 25.0))
+
+    async with session_factory() as session:
+        await _insert_movie(session, tenant, movie_id)
+        repo = SqlAlchemyClipRepository(session, ctx)
+        await repo.add(clip)
+        await session.commit()
+
+    clip.mark_rendered(bucket="renders", key=f"{clip.id}.mp4")
+
+    async with session_factory() as session:
+        repo = SqlAlchemyClipRepository(session, ctx)
+        await repo.update(clip)
+        await session.commit()
+
+    async with session_factory() as session:
+        repo = SqlAlchemyClipRepository(session, ctx)
+        reloaded = await repo.get(clip.id)
+
+    assert reloaded is not None
+    assert reloaded.status is ClipStatus.RENDERED
+    assert reloaded.render_bucket == "renders"
+    assert reloaded.render_key == f"{clip.id}.mp4"
