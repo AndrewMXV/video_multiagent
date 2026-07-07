@@ -19,7 +19,7 @@ from pydantic import BaseModel
 from vpipe.core.errors import InvariantViolation, RetryableError
 from vpipe.core.observability import get_logger
 from vpipe.core.ports.plugins import PluginFactory, ProviderKind
-from vpipe.core.ports.video import MediaInfo, RenderProfile, VideoProcessor
+from vpipe.core.ports.video import BrandProfile, MediaInfo, RenderProfile, VideoProcessor
 
 _logger = get_logger(__name__)
 
@@ -32,6 +32,11 @@ _BLURPAD = (
     "crop={w}:{h},boxblur=20[bg];"
     "[0:v]scale={w}:{h}:force_original_aspect_ratio=decrease[fg];"
     "[bg][fg]overlay=(W-w)/2:(H-h)/2"
+)
+
+_LOGO_OVERLAY = (
+    "[1:v]scale={w}:-1,format=rgba,colorchannelmixer=aa={aa:.2f}[logo];"
+    "[0:v][logo]overlay=W-w-{m}:{m}"
 )
 
 
@@ -178,6 +183,29 @@ class FfmpegVideoProcessor(VideoProcessor):
         if code != 0:
             raise RuntimeError(
                 f"ffmpeg exited {code} burning subtitles into {src}: "
+                f"{stderr.decode(errors='replace')}"
+            )
+
+    async def overlay_logo(
+        self, src: Path, dst: Path, *, logo: Path, profile: BrandProfile
+    ) -> None:
+        # ``logo`` is an INPUT file (-i str(logo)) -- a plain argv item, not a
+        # filter-string path -- so there is no lavfi escaping concern here,
+        # unlike burn_subtitles. -c:a copy is used unconditionally: it is a
+        # silent no-op on video-only (-an) inputs, mirroring burn_subtitles.
+        argv = [
+            "ffmpeg", "-y", "-i", str(src), "-i", str(logo),
+            "-filter_complex",
+            _LOGO_OVERLAY.format(
+                w=profile.logo_width_px, aa=profile.opacity, m=profile.margin_px
+            ),
+            "-c:v", "libx264", "-crf", "23", "-preset", "veryfast",
+            "-c:a", "copy", "-movflags", "+faststart", str(dst),
+        ]
+        code, _stdout, stderr = await _run_subprocess(argv, timeout_s=self._render_timeout_s)
+        if code != 0:
+            raise RuntimeError(
+                f"ffmpeg exited {code} overlaying logo onto {src}: "
                 f"{stderr.decode(errors='replace')}"
             )
 

@@ -1,5 +1,6 @@
 """End-to-end vertical slice: POST /movies -> pump -> ANALYZED movie + 2 DISCOVERED clips."""
 import hashlib
+from pathlib import Path
 
 from vpipe.contexts.clips.domain import ClipStatus
 from vpipe.contexts.clips.subtitles import SubtitleStyle, build_ass
@@ -16,6 +17,11 @@ _FAKE_SEGMENTS = [
     TranscriptSegment(start=2.0, end=4.0, text="It is deterministic for tests."),
 ]
 
+# The committed logo fixture the branding worker overlays. Seeded into tenant-scoped
+# storage at assets/logo.png before the pump so BOTH clips take the OVERLAY path; the
+# test derives the expected watermarked bytes INDEPENDENTLY from these bytes.
+_LOGO_BYTES = (Path(__file__).parent.parent / "fixtures" / "logo.png").read_bytes()
+
 
 async def test_slice_movie_to_clips_end_to_end(slice_env):
     env = slice_env
@@ -23,6 +29,8 @@ async def test_slice_movie_to_clips_end_to_end(slice_env):
     # Seed the source object so library_scanner/transcription can storage.get it
     # (the FAKE video/stt providers ignore the bytes, but the object must exist).
     await env.put_source_object("media", "library/the-pump.mp4", b"FAKE-VIDEO")
+    # Seed the tenant's logo asset so branding takes the OVERLAY path for both clips.
+    await env.put_source_object("media", "assets/logo.png", _LOGO_BYTES)
 
     resp = await env.client.post(
         "/movies",
@@ -60,9 +68,9 @@ async def test_slice_movie_to_clips_end_to_end(slice_env):
     # -> DiscoverClips -> Clip persistence, unmangled).
     clips = sorted(await env.list_clips(movie_id), key=lambda c: c.start_time)
     assert len(clips) == 2
-    # The render join fed the subtitle fan-out, which carried both clips all the
-    # way to SUBTITLED (RENDERED -> SUBTITLED), the pipeline's new terminal state.
-    assert all(c.status is ClipStatus.SUBTITLED for c in clips)
+    # The render join fed the subtitle fan-out (RENDERED -> SUBTITLED), which fed the
+    # branding fan-out, carrying both clips to BRANDED -- the pipeline's new terminal.
+    assert all(c.status is ClipStatus.BRANDED for c in clips)
     assert [(c.start_time, c.end_time) for c in clips] == [(0.0, 16.0), (30.0, 48.0)]
     assert clips[0].viral_score == 0.9 and clips[0].emotion == "joy"
     assert clips[0].transcript == "This is a fake transcript. It is deterministic for tests."
@@ -114,15 +122,37 @@ async def test_slice_movie_to_clips_end_to_end(slice_env):
     # what the burn path produced), so the byte asserts above are load-bearing.
     assert expected_sub_a != obj0
 
+    # Branding landed end to end. The logo was seeded at assets/logo.png before the
+    # pump, so BOTH clips took the OVERLAY path: the (fake) VIDEO port watermarked the
+    # logo onto each clip's .sub.mp4, encoded as "FAKE-BRAND-" + sha1(logo)[:8] + "-"
+    # + <that clip's subtitled bytes>[:16]. We derive the expected bytes INDEPENDENTLY
+    # from each clip's ACTUAL .sub.mp4 (a burn for A, a copy-through for B), never a
+    # re-derivation, so each object is checked against a computation the worker didn't do.
+    logo_digest = hashlib.sha1(_LOGO_BYTES).hexdigest()[:8].encode()
+    for clip in clips:
+        sub_bytes = await env.get_object("media", f"renders/{clip.id}.sub.mp4")
+        expected_branded = b"FAKE-BRAND-" + logo_digest + b"-" + sub_bytes[:16]
+        got = await env.get_object("media", f"renders/{clip.id}.branded.mp4")
+        assert got == expected_branded
+        assert clip.branded_bucket == "media"
+        assert clip.branded_key == f"renders/{clip.id}.branded.mp4"
+
+    # The clean renders AND their .sub.mp4 siblings are STILL present -- branding adds
+    # a new .branded.mp4 object; it does not remove or mutate the upstream artifacts.
+    assert await env.get_object("media", f"renders/{clips[0].id}.mp4") == obj0
+    assert await env.get_object("media", f"renders/{clips[1].id}.mp4") == obj1
+    assert await env.get_object("media", f"renders/{clips[0].id}.sub.mp4") == expected_sub_a
+    assert await env.get_object("media", f"renders/{clips[1].id}.sub.mp4") == obj1
+
     # movie.analyzed v2 observability landed on the aggregate (movie.meta).
     assert movie.meta["analysis"]["reasons"]
 
     # every dispatched task succeeded (commit-before-ack, no DLQ). The SUCCEEDED
     # set now includes the TWO video_cutter render tasks (one per discovered clip).
     statuses = await env.task_statuses()
-    # library_scanner, transcription, movie_analysis, clip_discovery,
-    # 2x video_cutter (render fan-out), 2x subtitle (subtitle fan-out) = 8.
-    assert len(statuses) >= 8
+    # library_scanner, transcription, movie_analysis, clip_discovery, 2x video_cutter
+    # (render fan-out), 2x subtitle (subtitle fan-out), 2x branding (branding fan-out) = 10.
+    assert len(statuses) >= 10
     assert all(s is TaskStatus.SUCCEEDED for s in statuses), statuses
     cutter_tasks = await env.tasks_for("video_cutter")
     assert len(cutter_tasks) == 2
@@ -132,9 +162,14 @@ async def test_slice_movie_to_clips_end_to_end(slice_env):
     subtitle_tasks = await env.tasks_for("subtitle")
     assert len(subtitle_tasks) == 2
     assert all(t.status is TaskStatus.SUCCEEDED for t in subtitle_tasks), subtitle_tasks
+    # The branding fan-out dispatched one task per subtitled clip, and both SUCCEEDED
+    # (logo present -> both took the overlay path and ack cleanly).
+    branding_tasks = await env.tasks_for("branding")
+    assert len(branding_tasks) == 2
+    assert all(t.status is TaskStatus.SUCCEEDED for t in branding_tasks), branding_tasks
 
     # D3: exactly ONE correlation_id threads every outbox row of the run
     # (movie.added, movie.scanned, transcript.generated, movie.analyzed,
-    # 2x clip.discovered, 2x clip.rendered, 2x clip.subtitled).
+    # 2x clip.discovered, 2x clip.rendered, 2x clip.subtitled, 2x clip.branded).
     correlations = await env.outbox_correlations()
     assert len(correlations) == 1, correlations

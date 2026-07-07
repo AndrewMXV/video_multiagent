@@ -19,6 +19,7 @@ from vpipe.core.pipeline import build_reducer, load_pipeline
 from vpipe.core.ports.event_bus import Subscription
 from vpipe.core.worker import Worker
 from vpipe.persistence.outbox import OutboxRelay
+from vpipe.workers.branding import Branding
 from vpipe.workers.clip_discovery import ClipDiscovery
 from vpipe.workers.library_scanner import LibraryScanner
 from vpipe.workers.movie_analysis import MovieAnalysis
@@ -48,6 +49,7 @@ def build_worker_registry(container: AppContainer) -> dict[str, Worker]:
         ClipDiscovery(),
         VideoCutter(),
         Subtitle(),
+        Branding(),
     ]
     return {worker.task_type: worker for worker in workers}
 

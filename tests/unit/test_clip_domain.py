@@ -175,3 +175,43 @@ def test_discovered_clips_share_one_correlation_id() -> None:
     m1 = first.pull_events()[0][1]
     m2 = second.pull_events()[0][1]
     assert m1.correlation_id == m2.correlation_id
+
+
+def _subtitled_clip() -> Clip:
+    """Build a SUBTITLED clip for mark_branded tests."""
+    clip = _rendered_clip()
+    clip.mark_subtitled(bucket="media", key=f"subtitled/{clip.id}.mp4")
+    clip.pull_events()
+    return clip
+
+
+def test_mark_branded_transitions_and_records_event() -> None:
+    clip = _subtitled_clip()  # SUBTITLED, events drained
+    clip.mark_branded(bucket="media", key=f"renders/{clip.id}.branded.mp4")
+    assert clip.status is ClipStatus.BRANDED
+    assert (
+        clip.branded_bucket == "media"
+        and clip.branded_key == f"renders/{clip.id}.branded.mp4"
+    )
+    ((ev, meta),) = clip.pull_events()
+    assert ev.event_type == "clip.branded"
+    assert ev.movie_id == clip.movie_id and ev.clip_id == clip.id and ev.key.endswith(".mp4")
+
+
+def test_mark_branded_requires_subtitled() -> None:
+    rendered = _rendered_clip()
+    with pytest.raises(InvalidStateTransition):
+        rendered.mark_branded(bucket="media", key="renders/x.branded.mp4")
+
+    clip = _subtitled_clip()
+    clip.mark_branded(bucket="media", key="renders/x.branded.mp4")
+    with pytest.raises(InvalidStateTransition):
+        clip.mark_branded(bucket="media", key="renders/x.branded.mp4")  # already BRANDED
+
+
+def test_mark_branded_rejects_empty_ref_without_transitioning() -> None:
+    clip = _subtitled_clip()
+    with pytest.raises(InvariantViolation):
+        clip.mark_branded(bucket="", key="renders/x.branded.mp4")
+    assert clip.status is ClipStatus.SUBTITLED and clip.branded_key is None
+    assert clip.pull_events() == []

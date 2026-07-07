@@ -100,6 +100,7 @@ async def test_build_worker_registry_has_slice_workers(tmp_path) -> None:
             "clip_discovery",
             "video_cutter",
             "subtitle",
+            "branding",
         }
         for key, worker in workers.items():
             assert worker.task_type == key
@@ -111,9 +112,9 @@ async def test_subscribe_workflow_engine_registers_and_subscribes(tmp_path) -> N
     container, stack = await build_container(_local_settings(tmp_path))
     try:
         subs = await subscribe_workflow_engine(container)
-        # trigger event + 6 stage result events, deduped == 7 subscriptions.
+        # trigger event + 7 stage result events, deduped == 8 subscriptions.
         # No separate start call is wired (D1): the trigger auto-starts on_event.
-        assert len(subs) == 7
+        assert len(subs) == 8
         for sub in subs:
             await sub.unsubscribe()
     finally:

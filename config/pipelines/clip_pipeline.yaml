@@ -31,3 +31,9 @@ stages:
     fan_out: false
     fan_out_from_join: true
     entity_type: clip
+  - name: branding
+    worker: branding
+    on_event: clip.branded
+    fan_out: false
+    fan_out_from_join: true
+    entity_type: clip

@@ -100,6 +100,33 @@ async def test_ffmpeg_burn_subtitles_preserves_geometry(tmp_path) -> None:
     assert video["codec_name"] == "h264"
 
 
+@ffmpeg_only
+async def test_ffmpeg_overlay_logo_preserves_geometry(tmp_path) -> None:
+    from vpipe.core.ports.video import BrandProfile, RenderProfile
+    from vpipe.plugins.video_ffmpeg import FfmpegVideoProcessor
+    v = FfmpegVideoProcessor()
+    rendered = tmp_path / "r.mp4"
+    await v.render_clip(
+        _FIX / "sample.mp4", rendered, start=0.25, end=1.75, profile=RenderProfile()
+    )
+    out = tmp_path / "b.mp4"
+    await v.overlay_logo(rendered, out, logo=_FIX / "logo.png", profile=BrandProfile())
+    assert out.stat().st_size > 0
+    info = await v.probe(out)
+    assert abs(info.duration - 1.5) < 0.35  # ≈ end - start (container/keyframe tolerance)
+    # geometry preserved (raw ffprobe, mirroring the inc-4/inc-5 pattern)
+    import asyncio as _a
+    import json as _json
+    proc = await _a.create_subprocess_exec(
+        "ffprobe", "-v", "quiet", "-print_format", "json", "-show_streams", str(out),
+        stdout=_a.subprocess.PIPE)
+    raw, _ = await proc.communicate()
+    streams = _json.loads(raw)["streams"]
+    video = next(s for s in streams if s["codec_type"] == "video")
+    assert (video["width"], video["height"]) == (1080, 1920)
+    assert video["codec_name"] == "h264"
+
+
 @openai_only
 async def test_openai_transcribes_sample(tmp_path) -> None:
     from vpipe.core.config import load_settings

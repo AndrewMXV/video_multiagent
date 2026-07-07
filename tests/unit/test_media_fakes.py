@@ -61,6 +61,40 @@ async def test_fake_burn_subtitles_derives_from_src_and_ass(tmp_path: Path) -> N
     assert out.read_bytes() != expected
 
 
+@pytest.mark.asyncio
+async def test_fake_overlay_logo_derives_from_src_and_logo(tmp_path: Path) -> None:
+    import hashlib
+
+    from vpipe.core.ports.video import BrandProfile
+    v = FakeVideoProcessor()
+    src = tmp_path / "in.mp4"
+    src.write_bytes(b"SUBTITLED-CLIP-BYTES-0123456789")
+    logo = tmp_path / "logo.png"
+    logo.write_bytes(b"\x89PNG-fake-logo-A")
+    out = tmp_path / "out.mp4"
+    await v.overlay_logo(src, out, logo=logo, profile=BrandProfile())
+    expected = (
+        b"FAKE-BRAND-"
+        + hashlib.sha1(logo.read_bytes()).hexdigest()[:8].encode()
+        + b"-" + src.read_bytes()[:16]
+    )
+    assert out.read_bytes() == expected
+    # a different logo -> different bytes
+    logo.write_bytes(b"\x89PNG-fake-logo-B")
+    await v.overlay_logo(src, out, logo=logo, profile=BrandProfile())
+    assert out.read_bytes() != expected
+
+
+def test_brand_profile_defaults() -> None:
+    from vpipe.core.ports.video import BrandProfile
+    p = BrandProfile()
+    assert (p.logo_key, p.logo_width_px, p.margin_px, p.opacity) == (
+        "assets/logo.png", 130, 48, 0.7,
+    )
+    with pytest.raises((AttributeError, TypeError)):
+        p.opacity = 0.1  # type: ignore[misc]
+
+
 def test_render_profile_defaults_are_shorts_baseline() -> None:
     p = RenderProfile()
     assert (p.width, p.height, p.video_codec, p.crf) == (1080, 1920, "libx264", 23)

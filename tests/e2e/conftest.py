@@ -164,8 +164,9 @@ class SliceEnv:
         """The clip-id basenames of every render object in THIS tenant's storage.
 
         Walks the local-FS storage root directly (the StorageProvider port has no
-        list capability) at ``<root>/media/t/<tenant>/renders/*.mp4`` so a test can
-        assert exactly-once rendering (no duplicate object on redelivery).
+        list capability) at ``<root>/media/t/<tenant>/renders/*.mp4`` and returns
+        filenames with suffixes ``.mp4`` (render), ``.sub.mp4`` (subtitled), and
+        ``.branded.mp4`` (branded). Callers must filter by suffix for their use case.
         """
         renders = (
             Path(self.container.settings.storage.root)

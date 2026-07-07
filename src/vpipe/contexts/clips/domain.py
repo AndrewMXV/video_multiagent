@@ -13,7 +13,12 @@ from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
-from vpipe.contexts.clips.integration import ClipDiscovered, ClipRendered, ClipSubtitled
+from vpipe.contexts.clips.integration import (
+    ClipBranded,
+    ClipDiscovered,
+    ClipRendered,
+    ClipSubtitled,
+)
 from vpipe.core.errors import InvalidStateTransition, InvariantViolation
 from vpipe.core.events import DomainEvent, EventMeta, make_meta
 from vpipe.core.ids import ClipId, MovieId, TenantId, new_clip_id
@@ -50,6 +55,7 @@ class ClipStatus(StrEnum):
     SCORED = "scored"
     RENDERED = "rendered"
     SUBTITLED = "subtitled"
+    BRANDED = "branded"
     PUBLISHED = "published"
     FAILED = "failed"
 
@@ -74,6 +80,8 @@ class Clip(BaseModel):
     render_key: str | None = None
     subtitled_bucket: str | None = None
     subtitled_key: str | None = None
+    branded_bucket: str | None = None
+    branded_key: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -168,6 +176,22 @@ class Clip(BaseModel):
         self.updated_at = datetime.now(UTC)
         self._record(
             ClipSubtitled(clip_id=self.id, movie_id=self.movie_id, bucket=bucket, key=key)
+        )
+
+    def mark_branded(self, *, bucket: str, key: str) -> None:
+        """Transition SUBTITLED → BRANDED, recording ``clip.branded``."""
+        if not bucket or not key:
+            raise InvariantViolation("branded ref bucket/key must be non-empty")
+        if self.status is not ClipStatus.SUBTITLED:
+            raise InvalidStateTransition(
+                f"clip {self.id}: cannot brand from {self.status.value!r}"
+            )
+        self.status = ClipStatus.BRANDED
+        self.branded_bucket = bucket
+        self.branded_key = key
+        self.updated_at = datetime.now(UTC)
+        self._record(
+            ClipBranded(clip_id=self.id, movie_id=self.movie_id, bucket=bucket, key=key)
         )
 
     def pull_events(self) -> list[tuple[DomainEvent, EventMeta]]:

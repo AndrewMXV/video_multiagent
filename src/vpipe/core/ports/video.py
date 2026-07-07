@@ -34,6 +34,16 @@ class RenderProfile:
     faststart: bool = True
 
 
+@dataclass(frozen=True, slots=True)
+class BrandProfile:
+    """Fixed logo-watermark baseline; becomes per-channel config in a later increment."""
+
+    logo_key: str = "assets/logo.png"
+    logo_width_px: int = 130
+    margin_px: int = 48
+    opacity: float = 0.7
+
+
 class VideoProcessor(ABC):
     """Extracts information and audio from a media file on the local filesystem."""
 
@@ -54,3 +64,9 @@ class VideoProcessor(ABC):
     @abstractmethod
     async def burn_subtitles(self, src: Path, dst: Path, *, subtitles: Path) -> None:
         """Re-encode ``src`` with the ASS file at ``subtitles`` burned in, writing ``dst``."""
+
+    @abstractmethod
+    async def overlay_logo(
+        self, src: Path, dst: Path, *, logo: Path, profile: BrandProfile
+    ) -> None:
+        """Re-encode ``src`` with the image at ``logo`` watermarked on top, writing ``dst``."""

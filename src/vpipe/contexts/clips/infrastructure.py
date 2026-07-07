@@ -40,6 +40,8 @@ class ClipORM(Base, TenantMixin, TimestampMixin):
     render_key: Mapped[str | None] = mapped_column(String, nullable=True)
     subtitled_bucket: Mapped[str | None] = mapped_column(String, nullable=True)
     subtitled_key: Mapped[str | None] = mapped_column(String, nullable=True)
+    branded_bucket: Mapped[str | None] = mapped_column(String, nullable=True)
+    branded_key: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
 def _to_orm(clip: Clip) -> ClipORM:
@@ -60,6 +62,8 @@ def _to_orm(clip: Clip) -> ClipORM:
         render_key=clip.render_key,
         subtitled_bucket=clip.subtitled_bucket,
         subtitled_key=clip.subtitled_key,
+        branded_bucket=clip.branded_bucket,
+        branded_key=clip.branded_key,
         created_at=clip.created_at,
         updated_at=clip.updated_at,
     )
@@ -83,6 +87,8 @@ def _to_domain(orm: ClipORM) -> Clip:
         render_key=orm.render_key,
         subtitled_bucket=orm.subtitled_bucket,
         subtitled_key=orm.subtitled_key,
+        branded_bucket=orm.branded_bucket,
+        branded_key=orm.branded_key,
         created_at=orm.created_at,
         updated_at=orm.updated_at,
     )
@@ -139,6 +145,8 @@ class SqlAlchemyClipRepository:
         orm.render_key = entity.render_key
         orm.subtitled_bucket = entity.subtitled_bucket
         orm.subtitled_key = entity.subtitled_key
+        orm.branded_bucket = entity.branded_bucket
+        orm.branded_key = entity.branded_key
         orm.updated_at = entity.updated_at
         await self._session.flush()
         return entity

@@ -71,3 +71,12 @@ def test_dialogue_lines_sorted_by_start() -> None:
     )
     lines = [line for line in doc.splitlines() if line.startswith("Dialogue:")]
     assert "earlier" in lines[0] and "later" in lines[1]
+
+
+def test_segment_ending_exactly_at_clip_start_is_excluded() -> None:
+    """Half-open lower-bound: seg.end == clip_start (False > False) is excluded."""
+    result = build_ass(
+        [_seg(start=-2.0, end=1.0, text="x")],
+        clip_start=1.0, clip_end=5.0, style=SubtitleStyle()
+    )
+    assert result == ""

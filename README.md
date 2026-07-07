@@ -10,10 +10,10 @@ control plane, a multi-tenant schema, and a config-driven `PipelineConfig` —
 plus **one thin vertical slice** wired end-to-end through it:
 
 ```
-MovieAdded → LibraryScanner → Transcription → MovieAnalysis (LLM) → ClipDiscovery → clip.discovered ×N → VideoCutter ×N → clip.rendered ×N → Subtitle ×N → clip.subtitled
+MovieAdded → LibraryScanner → Transcription → MovieAnalysis (LLM) → ClipDiscovery → clip.discovered ×N → VideoCutter ×N → clip.rendered ×N → Subtitle ×N → clip.subtitled ×N → Branding ×N → clip.branded
 ```
 
-Only 6 of the eventual ~18 workers exist — every external capability sits
+Only 7 of the eventual ~18 workers exist — every external capability sits
 behind a port (`core/ports/`), so the remaining workers and providers drop in
 against stable seams without touching this code. The same builder
 (`build_container`) wires the FastAPI app, every CLI process, and the tests —
@@ -50,7 +50,9 @@ LLM call can never be double-paid by a lease-expiry redelivery.
 > increment 4 — video render pipeline — adds
 > [`docs/superpowers/specs/2026-07-07-increment-4-video-render-design.md`](docs/superpowers/specs/2026-07-07-increment-4-video-render-design.md);
 > increment 5 — subtitles — adds
-> [`docs/superpowers/specs/2026-07-07-increment-5-subtitles-design.md`](docs/superpowers/specs/2026-07-07-increment-5-subtitles-design.md))
+> [`docs/superpowers/specs/2026-07-07-increment-5-subtitles-design.md`](docs/superpowers/specs/2026-07-07-increment-5-subtitles-design.md);
+> increment 6 — branding — adds
+> [`docs/superpowers/specs/2026-07-07-increment-6-branding-design.md`](docs/superpowers/specs/2026-07-07-increment-6-branding-design.md))
 
 **Increment 4** completes the vertical slice with the `VideoCutter` worker: when
 the discovery join completes, each collected clip fans out its own render task
@@ -79,6 +81,22 @@ copy-through unchanged (no FFmpeg call). Terminal subtitle failures (DEAD
 posture) dead-letter that clip's subtitle task while leaving the workflow
 RUNNING and other clips' subtitles proceeding — the clean renders are
 preserved. See [Failure semantics: DEAD-subtitle](#failure-semantics-dead-subtitle-increment-5)
+below.
+
+**Increment 6** overlays a **tenant's logo as a semi-transparent watermark** in
+the top-right corner of every subtitled short: the `Branding` worker consumes
+`clip.subtitled`, checks if a logo exists via the `storage.exists()` port method,
+and either overlays it (via a new `overlay_logo` port method on `VideoProcessor`,
+behind the same FFmpeg + fake pattern) or copies the subtitled clip through
+unchanged. The logo is provisioned per-tenant at the fixed path `assets/logo.png`
+(no per-channel branding profiles yet — those join in a later increment alongside
+native-ad campaign features). Provisioning that asset is currently a documented
+manual step (a `vpipe ingest`-style upload, or a direct MinIO/local-FS put to
+`assets/logo.png`); a dedicated `upload-asset` CLI ships with the channels
+increment. This is the third chained fan-out-join stage — again
+pure config-only wiring. Terminal branding failures (DEAD posture) dead-letter
+that clip's branding task while leaving the workflow RUNNING and sibling clips
+branding normally. See [Failure semantics: DEAD-branding](#failure-semantics-dead-branding-increment-6)
 below.
 
 ---
@@ -125,7 +143,7 @@ vpipe seed         # create the default tenant (idempotent; slug="default")
 ```
 
 Then, in **separate terminals** (each with `APP_PROFILE=local` exported), start
-the control-plane loops and the six slice workers — each runs forever until
+the control-plane loops and the seven slice workers — each runs forever until
 you stop it:
 
 ```bash
@@ -137,6 +155,7 @@ vpipe run-worker movie_analysis      # LLM clip discovery over the transcript, e
 vpipe run-worker clip_discovery      # discovers clips per candidate span, emits clip.discovered
 vpipe run-worker video_cutter        # renders clip spans as vertical 9:16 videos, emits clip.rendered
 vpipe run-worker subtitle            # burns phrase-timed captions onto rendered clips, emits clip.subtitled
+vpipe run-worker branding            # overlays tenant logo watermark, emits clip.branded
 ```
 
 Finally, serve the API in another terminal:
@@ -213,6 +232,7 @@ vpipe run-worker movie_analysis
 vpipe run-worker clip_discovery
 vpipe run-worker video_cutter
 vpipe run-worker subtitle
+vpipe run-worker branding
 uvicorn vpipe.interfaces.main:app
 ```
 
@@ -328,7 +348,7 @@ workers:
 A **terminal render failure** (e.g., ffmpeg subprocess error, invalid
 `RenderProfile`, corrupted source media) in the `VideoCutter` worker triggers
 the **DEAD-render** posture: the task is immediately dead-lettered on the first
-attempt (no retries), the affected **clip's task becomes `FAILED`** and is
+attempt (no retries), the affected **clip's task becomes `DEAD`** and is
 recorded in the task store, **but the workflow instance remains `RUNNING`** —
 other clips render normally and the workflow is not blocked. Note one
 structural consequence: because the subtitle fan-out is gated on the render
@@ -346,18 +366,31 @@ advanced" and tasks record all terminal failures for audit and replay.
 A **terminal subtitle failure** (e.g., ffmpeg burn error, corrupted render
 stream) in the `Subtitle` worker triggers the **DEAD-subtitle** posture: the
 task is immediately dead-lettered on the first attempt (no retries), the
-affected **clip's task becomes `FAILED`** and is recorded in the task store,
+affected **clip's task becomes `DEAD`** and is recorded in the task store,
 **but the workflow instance remains `RUNNING`** — other clips' subtitles proceed
 normally and the workflow is not blocked. The clean render (at `render_key`) is
 preserved alongside the failure; a later increment's failure policy will decide
 replay strategy. This mirrors the DEAD-render posture (increment 4).
+
+### Failure semantics: DEAD-branding (increment 6)
+
+A **terminal branding failure** (e.g., ffmpeg overlay error, corrupted subtitled
+stream) in the `Branding` worker triggers the **DEAD-branding** posture: the
+task is immediately dead-lettered on the first attempt (no retries), the affected
+**clip's task becomes `DEAD`** and is recorded in the task store, **but the
+workflow instance remains `RUNNING`** — other clips' branding proceeds normally
+and the workflow is not blocked. The subtitled clip (at `subtitled_key`) is
+preserved alongside the failure; a later increment's failure policy will decide
+replay strategy. This is structurally identical to DEAD-subtitle (increment 5) —
+a single failed clip's branding does not halt the workflow or block its sibling
+clips' branding tasks.
 
 ---
 
 ## Tests
 
 ```bash
-# whole suite (333 passed, 9 skipped as of this increment — see below)
+# whole suite (349 passed, 10 skipped as of this increment — see below)
 .venv/bin/python -m pytest -q
 
 # by tier
@@ -383,9 +416,9 @@ OPENAI_API_KEY=sk-... VPIPE_OPENAI=1 .venv/bin/python -m pytest tests/integratio
 ```
 
 Running just `pytest -q` (no Docker, no `VPIPE_FFMPEG`/`VPIPE_OPENAI`) reports
-`333 passed, 9 skipped` — 4 skips are the Postgres/Redis/MinIO cases in
+`349 passed, 10 skipped` — 4 skips are the Postgres/Redis/MinIO cases in
 `tests/integration/test_docker_adapters.py` (`VPIPE_DOCKER=1` + compose stack
-up), and 5 are the ffmpeg/OpenAI-STT/OpenAI-LLM cases in
+up), and 6 are the ffmpeg/OpenAI-STT/OpenAI-LLM cases in
 `tests/integration/test_media_real.py` and `tests/integration/test_llm_real.py`
 above (`VPIPE_OPENAI=1` gates BOTH the STT and LLM real-adapter tests, off the
 same `OPENAI_API_KEY`). "Passes only locally" is treated as **not done**: the
@@ -613,6 +646,34 @@ OpenAI-LLM gated tests — none run in the default `pytest -q`).
 
 Current state at the close of increment 5: **333 passed, 9 skipped** (4 are
 the docker-gated adapter tests, `VPIPE_DOCKER=1`; 5 are the ffmpeg/OpenAI-STT/
+OpenAI-LLM gated tests — none run in the default `pytest -q`).
+
+---
+
+## Definition of done — increment 6, branding (design spec §8)
+
+- [x] `BrandProfile` dataclass + `overlay_logo` on the VIDEO port (fake + FFmpeg
+      overlay filter, gated test RUN); committed logo fixture (`tests/fixtures/logo.png`).
+- [x] `BRANDED` status + `mark_branded` + `ClipBranded(movie_id)` event +
+      `branded_*` columns + migration 0005 + drift-guard green.
+- [x] `Branding` worker: idempotent (status guard precedes any storage/video
+      resolution), pure, missing-logo copy-through via `storage.exists()`,
+      transient-storage-error PROPAGATION (retry vs. DLQ stays the `WorkerRunner`'s
+      call), zero VIDEO provider access if logo absent.
+- [x] Pipeline stage appended config-only (`core/pipeline.py` byte-unchanged —
+      verified); registry + subscriptions (8) updated; third chained fan-out-join
+      stage.
+- [x] E2E: branded path with independently-derived bytes + no-logo copy-through
+      variant + crash-injection exactly-once per clip + branding-DEAD per-branch
+      isolation (sibling clips proceed); subtitled + clean renders preserved.
+- [x] Inc-5 carry-over nits closed (T1). README updated (pipeline diagram,
+      increment 6 section, worker list, test counts, failure-semantics); logo
+      provisioning note (assets/logo.png, production upload step, future channels
+      increment for per-channel branding/native-ad campaigns). ruff clean;
+      lint-imports 3 kept, zero ignores.
+
+Current state at the close of increment 6: **349 passed, 10 skipped** (4 are
+the docker-gated adapter tests, `VPIPE_DOCKER=1`; 6 are the ffmpeg/OpenAI-STT/
 OpenAI-LLM gated tests — none run in the default `pytest -q`).
 
 ---

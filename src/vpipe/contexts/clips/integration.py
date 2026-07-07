@@ -49,3 +49,15 @@ class ClipSubtitled(DomainEvent):
     movie_id: UUID
     bucket: str
     key: str
+
+
+@register
+class ClipBranded(DomainEvent):
+    """A clip was branded with a logo watermark."""
+
+    event_type: ClassVar[str] = "clip.branded"
+
+    clip_id: UUID
+    movie_id: UUID
+    bucket: str
+    key: str
