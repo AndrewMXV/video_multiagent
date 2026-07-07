@@ -23,3 +23,6 @@ video:
 stt:
   provider: openai
   openai_model: whisper-1
+llm:
+  provider: openai
+  openai_model: gpt-4o-mini

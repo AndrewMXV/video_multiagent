@@ -9,6 +9,8 @@ from __future__ import annotations
 from typing import ClassVar
 from uuid import UUID
 
+from pydantic import BaseModel, ConfigDict, Field
+
 from vpipe.core.events import DomainEvent, register
 
 
@@ -49,14 +51,28 @@ class TranscriptGenerated(DomainEvent):
     segment_count: int
 
 
+class CandidateSpan(BaseModel):
+    """An LLM-selected clip candidate. Published event vocabulary (movies context owns it)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    start: float
+    end: float
+    # worker pre-clamps; bounds enforced OUTSIDE the LLM strict boundary
+    viral_score: float = Field(ge=0.0, le=1.0)
+    emotion: str  # plain str on the wire; the Emotion Literal lives at the LLM boundary
+    excerpt: str  # may be "" when no segment overlaps
+
+
 @register
 class MovieAnalyzed(DomainEvent):
     """MovieAnalysis produced candidate spans + dominant emotion."""
 
     event_type: ClassVar[str] = "movie.analyzed"
 
+    schema_version: int = 2
     movie_id: UUID
     scene_count: int
     dominant_emotion: str
-    candidate_spans: list[tuple[float, float]]
+    candidate_spans: list[CandidateSpan]
     language: str

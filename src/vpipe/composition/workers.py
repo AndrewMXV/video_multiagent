@@ -12,6 +12,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from vpipe.composition.container import AppContainer
+from vpipe.contexts.movies.analysis import ClipRules
 from vpipe.core.config import config_dir
 from vpipe.core.observability import get_logger
 from vpipe.core.pipeline import build_reducer, load_pipeline
@@ -38,7 +39,10 @@ def build_worker_registry(container: AppContainer) -> dict[str, Worker]:
     workers: list[Worker] = [
         LibraryScanner(),
         Transcription(),
-        MovieAnalysis(),
+        MovieAnalysis(
+            rules=ClipRules(**container.settings.clip_rules.model_dump()),
+            max_input_tokens=container.settings.llm.max_input_tokens,
+        ),
         ClipDiscovery(),
     ]
     return {worker.task_type: worker for worker in workers}

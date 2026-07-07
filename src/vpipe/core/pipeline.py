@@ -79,6 +79,11 @@ def build_reducer(config: PipelineConfig) -> Reducer:
         # payload (e.g. movie.analyzed.candidate_spans), then dispatch this stage.
         if stage.join_count_from is not None:
             items = payload.get(stage.join_count_from) or []
+            if not items:
+                # Nothing will ever emit the join events: complete now instead of
+                # dispatching a stage that can never join (deadlock otherwise).
+                state[_STAGE_INDEX] = len(stages)
+                return [Complete(result={"clip_ids": []})]
             state[_JOIN_EXPECTED] = len(items)
             state[_JOIN_IDS] = []
         base = {

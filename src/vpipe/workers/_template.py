@@ -23,8 +23,10 @@ Guidelines:
   * Every emitted event payload MUST include `movie_id` so the workflow engine
     can route by `f"movie:{movie_id}"` (D2). The domain aggregates do this when
     they record their events via make_meta.
-  * Raise `RetryableError` for transient failures (the runner backs off);
-    any other exception dead-letters after `max_retries`.
+  * Raise `RetryableError` for transient failures (the runner backs off and
+    retries up to `max_retries` times before dead-lettering); any other
+    exception is terminal and dead-letters IMMEDIATELY, on the first attempt
+    -- never re-run (and never re-paid for) a failure that will not change.
 """
 from __future__ import annotations
 

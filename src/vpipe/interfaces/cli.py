@@ -106,8 +106,13 @@ def run_engine() -> None:
 
 
 @app.command("run-worker")
-def run_worker(worker_type: str, poll: float = 1.0, lease: float = 60.0) -> None:
-    """Run a WorkerRunner loop for one worker type."""
+def run_worker(worker_type: str, poll: float = 1.0, lease: float | None = None) -> None:
+    """Run a WorkerRunner loop for one worker type.
+
+    ``lease``/``heartbeat``/``handle_timeout`` default from
+    ``Settings.workers`` (T5 runner knobs); passing ``--lease`` overrides the
+    configured lease for this invocation.
+    """
     configure_logging(json=True)
 
     async def _run() -> None:
@@ -125,6 +130,7 @@ def run_worker(worker_type: str, poll: float = 1.0, lease: float = 60.0) -> None
                 tenant = await seed_default_tenant(session)
                 await session.commit()
             tenant_ctx = TenantContext(tenant_id=TenantId(str(tenant.id)))
+            lease_s = lease if lease is not None else settings.workers.lease_s
             runner = WorkerRunner(
                 worker=worker,
                 queue=container.queue,
@@ -133,7 +139,13 @@ def run_worker(worker_type: str, poll: float = 1.0, lease: float = 60.0) -> None
                 clock=SystemClock(),
                 retry=RetryPolicy(base=timedelta(seconds=1), cap=timedelta(seconds=60)),
                 logger=get_logger(f"vpipe.worker.{worker_type}"),
-                lease=timedelta(seconds=lease),
+                lease=timedelta(seconds=lease_s),
+                heartbeat_every=(
+                    timedelta(seconds=settings.workers.heartbeat_every_s)
+                    if settings.workers.heartbeat_every_s
+                    else None
+                ),
+                handle_timeout=timedelta(seconds=settings.workers.handle_timeout_s),
             )
             await runner.run_forever(timedelta(seconds=poll))
         finally:

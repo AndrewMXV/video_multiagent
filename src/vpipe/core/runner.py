@@ -8,6 +8,7 @@ hops into effectively-exactly-once effects for every one of the 18 workers.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
@@ -16,7 +17,7 @@ import structlog
 
 from vpipe.core.clock import Clock
 from vpipe.core.context import bind_correlation
-from vpipe.core.errors import RetryableError
+from vpipe.core.errors import InvariantViolation, RetryableError
 from vpipe.core.observability import bind_context
 from vpipe.core.ports.plugins import ProviderResolver
 from vpipe.core.ports.repository import UnitOfWork
@@ -70,6 +71,8 @@ class WorkerRunner:
         logger: structlog.BoundLogger,
         *,
         lease: timedelta = timedelta(seconds=60),
+        heartbeat_every: timedelta | None = None,
+        handle_timeout: timedelta = timedelta(minutes=15),
     ) -> None:
         self._worker = worker
         self._queue = queue
@@ -79,6 +82,8 @@ class WorkerRunner:
         self._retry = retry
         self._logger = logger
         self._lease = lease
+        self._heartbeat_every = heartbeat_every
+        self._handle_timeout = handle_timeout
 
     async def run_once(self) -> bool:
         """Dequeue and process at most one task. Returns False if the queue is empty."""
@@ -120,7 +125,7 @@ class WorkerRunner:
             if await uow.processed_tasks.seen(leased.idempotency_key):
                 log.info("task.duplicate.skipped")
                 await uow.commit()
-                await self._queue.ack(leased.id, leased.lease_token)
+                await self._safe_ack(leased, log)
                 return
 
             ctx = WorkerContext(
@@ -130,27 +135,79 @@ class WorkerRunner:
                 resolver=self._resolver,
                 clock=self._clock,
             )
+            # Heartbeat keeps the lease alive while `handle` runs (which may be a
+            # long-lived, already-paid-for API call). A plain task -- NEVER a
+            # TaskGroup -- because an ExceptionGroup would break the
+            # `except RetryableError` dispatch below, and a heartbeat bug must
+            # never cancel in-flight work we've already paid for.
+            hb = asyncio.create_task(self._heartbeat(leased, log))
             try:
-                result = await self._worker.handle(leased, ctx)
-            except RetryableError as exc:
-                await uow.rollback()
-                await self._fail(leased, str(exc), retryable=True, log=log)
-                return
-            except Exception as exc:  # noqa: BLE001 - runner is the fault boundary
-                await uow.rollback()
-                await self._fail(leased, repr(exc), retryable=False, log=log)
-                return
+                try:
+                    async with asyncio.timeout(self._handle_timeout.total_seconds()):
+                        result = await self._worker.handle(leased, ctx)
+                except RetryableError as exc:
+                    await uow.rollback()
+                    await self._fail(leased, str(exc), retryable=True, log=log)
+                    return
+                except TimeoutError as exc:
+                    await uow.rollback()
+                    await self._fail(
+                        leased, f"handle timeout: {exc!r}", retryable=True, log=log
+                    )
+                    return
+                except Exception as exc:  # noqa: BLE001 - runner is the fault boundary
+                    await uow.rollback()
+                    await self._fail(leased, repr(exc), retryable=False, log=log)
+                    return
 
-            # Stage state + events + followups + dedup marker into ONE transaction.
-            for event, meta in result.events:
-                uow.add_event(event, meta)
-            for followup in result.followups:
-                await self._queue.enqueue(followup, uow=uow)
-            await uow.processed_tasks.mark(leased.idempotency_key)
+                # Stage state + events + followups + dedup marker into ONE transaction.
+                for event, meta in result.events:
+                    uow.add_event(event, meta)
+                for followup in result.followups:
+                    await self._queue.enqueue(followup, uow=uow)
+                await uow.processed_tasks.mark(leased.idempotency_key)
 
-            await uow.commit()  # atomic: state + outbox + followups + marker
-            await self._queue.ack(leased.id, leased.lease_token)  # AFTER commit, never before
+                await uow.commit()  # atomic: state + outbox + followups + marker
+            finally:
+                # `return` above runs this `finally` first, so the heartbeat never
+                # outlives `_process` regardless of which branch exits.
+                hb.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await hb
+            await self._safe_ack(leased, log)  # AFTER commit, never before
+
+    async def _heartbeat(self, leased: LeasedTask, log: structlog.BoundLogger) -> None:
+        """Periodically extend the lease while `handle` is in flight.
+
+        If the lease was reclaimed (stale/lost token), log and STOP -- do not
+        touch `handle`. The post-commit ack is fenced (see `_safe_ack`) and the
+        dedup marker arbitrates on redelivery, so a lost lease is safe, never a
+        crash.
+        """
+        interval = max(self._heartbeat_every or self._lease / 3, timedelta(seconds=0.005))
+        while True:
+            await asyncio.sleep(interval.total_seconds())  # sleep-first: lease is fresh at claim
+            try:
+                await self._queue.extend_lease(leased.id, leased.lease_token, by=self._lease)
+                log.debug("task.lease.extended")
+            except InvariantViolation:
+                log.warning("task.lease.lost")  # reclaimed elsewhere: stop; never cancel handle
+                return
+            except Exception as exc:  # noqa: BLE001 - transient store blip; beat again next tick
+                log.warning("task.lease.heartbeat_error", error=repr(exc))
+
+    async def _safe_ack(self, leased: LeasedTask, log: structlog.BoundLogger) -> None:
+        """Ack, fenced: a lease reclaimed mid-run makes this ack stale.
+
+        State is already committed at this point, so a rejected ack is not a
+        failure -- it just means redelivery will hit the dedup marker instead of
+        re-running `handle`. Must never propagate and crash the runner loop.
+        """
+        try:
+            await self._queue.ack(leased.id, leased.lease_token)
             log.info("task.succeeded")
+        except InvariantViolation:
+            log.warning("task.ack.fenced")
 
     async def _fail(
         self,
@@ -171,6 +228,9 @@ class WorkerRunner:
         else:
             retry_in = None
             log.error("task.dead_lettered", attempt=leased.attempt, error=error)
-        await self._queue.nack(
-            leased.id, leased.lease_token, error=error, retry_in=retry_in
-        )
+        try:
+            await self._queue.nack(
+                leased.id, leased.lease_token, error=error, retry_in=retry_in
+            )
+        except InvariantViolation:
+            log.warning("task.nack.fenced")

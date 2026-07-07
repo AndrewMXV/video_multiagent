@@ -193,7 +193,12 @@ class PostgresTaskQueue(TaskQueue):
                 row.last_error = error
                 row.lease_token = None
                 row.lease_expires_at = None
-                if retry_in is None and row.attempt >= row.max_retries:
+                if retry_in is None:
+                    # Terminal failure: dead-letter immediately. The runner only
+                    # passes retry_in=None for a non-retryable error, or for a
+                    # retryable one that has exhausted max_retries -- either way,
+                    # there is nothing to gain (and a paid API call to lose) by
+                    # re-running the same failure again.
                     row.status = TaskStatus.DEAD
                     _logger.warning(
                         "task.dead_lettered",
@@ -205,7 +210,7 @@ class PostgresTaskQueue(TaskQueue):
                 else:
                     row.status = TaskStatus.PENDING
                     row.attempt = row.attempt + 1
-                    row.available_at = now + (retry_in or timedelta(0))
+                    row.available_at = now + retry_in
 
     async def extend_lease(self, task_id: UUID, lease_token: UUID, by: timedelta) -> None:
         now = self._clock.now()

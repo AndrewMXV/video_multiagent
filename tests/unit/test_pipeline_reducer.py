@@ -191,6 +191,23 @@ def test_join_stays_until_last_clip_then_completes() -> None:
     assert len(cmds[0].result["clip_ids"]) == 2
 
 
+def test_empty_join_source_completes_immediately_with_no_dispatch() -> None:
+    reduce = build_reducer(_join_config())
+    state = _state()
+    reduce(state, "movie.added", {"movie_id": "abc"})
+    reduce(state, "movie.scanned", {"movie_id": "abc"})
+    # Advancing INTO the join stage with an empty candidate_spans list: nothing
+    # will ever emit clip.discovered, so complete now instead of deadlocking.
+    cmds = reduce(
+        state, "movie.analyzed", {"movie_id": "abc", "candidate_spans": []}
+    )
+    assert len(cmds) == 1
+    assert isinstance(cmds[0], Complete)
+    assert cmds[0].result == {"clip_ids": []}
+    # terminal: further events are ignored
+    assert reduce(state, "clip.discovered", {"clip_id": "x"}) == []
+
+
 def test_load_pipeline_parses_yaml(tmp_path: Path) -> None:
     text = """
 name: clip_pipeline

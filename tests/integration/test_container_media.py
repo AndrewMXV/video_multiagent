@@ -21,6 +21,17 @@ async def test_local_container_resolves_fake_media_providers() -> None:
         await stack.aclose()
 
 
+async def test_local_container_resolves_fake_llm() -> None:
+    container, stack = await build_container(load_settings("local"))
+    try:
+        resolver = container.resolver_factory(TenantContext(tenant_id=new_tenant_id()))
+        from vpipe.plugins.llm_fake import FakeLlmProvider
+
+        assert isinstance(resolver.resolve(ProviderKind.LLM), FakeLlmProvider)
+    finally:
+        await stack.aclose()
+
+
 def test_clip_pipeline_has_transcription_stage() -> None:
     from vpipe.core.pipeline import load_pipeline
     cfg = load_pipeline("config/pipelines/clip_pipeline.yaml")

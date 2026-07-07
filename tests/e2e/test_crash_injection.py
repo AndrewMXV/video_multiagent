@@ -31,9 +31,14 @@ async def test_crash_between_commit_and_ack_is_idempotent(slice_env, monkeypatch
     assert env.crash_fired(), "expected the injected clip_discovery ack crash to fire"
     assert state.status is WorkflowStatus.COMPLETED, state
 
-    # Redelivery hit the dedup path -> EXACTLY two clips, never four.
-    clips = await env.list_clips(movie_id)
+    # Redelivery hit the dedup path -> EXACTLY two clips, never four, and the
+    # FakeLlm-derived enrichment is intact (proves the dedup replay never
+    # re-derives/duplicates the enriched spans either).
+    clips = sorted(await env.list_clips(movie_id), key=lambda c: c.start_time)
     assert len(clips) == 2
+    assert [(c.start_time, c.end_time) for c in clips] == [(0.0, 16.0), (30.0, 48.0)]
+    assert clips[0].viral_score == 0.9 and clips[0].emotion == "joy"
+    assert clips[1].viral_score == 0.7 and clips[1].emotion == "surprise"
 
     # The redelivered clip_discovery task is acked on the dedup path -> all SUCCEEDED.
     statuses = await env.task_statuses()

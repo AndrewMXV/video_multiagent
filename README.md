@@ -10,7 +10,7 @@ control plane, a multi-tenant schema, and a config-driven `PipelineConfig` —
 plus **one thin vertical slice** wired end-to-end through it:
 
 ```
-MovieAdded → LibraryScanner → Transcription → MovieAnalysis (stub) → ClipDiscovery (stub) → ClipDiscovered
+MovieAdded → LibraryScanner → Transcription → MovieAnalysis (LLM) → ClipDiscovery → ClipDiscovered
 ```
 
 Only 4 of the eventual ~18 workers exist — every external capability sits
@@ -29,10 +29,24 @@ subprocesses) and OpenAI's audio-transcription API — selected the same way as
 every other seam; see [Video/STT providers](#videostt-providers-video--speech-to-text)
 below.
 
+**Increment 3** replaces the stub `MovieAnalysis` with a real LLM-driven clip
+discovery worker, behind a new `LlmProvider` port: it prompts an LLM with the
+movie's transcript, gets back candidate viral clip spans (scored + emotion-
+tagged), deterministically clamps/de-overlaps/caps them on our side (an LLM
+can never violate `ClipRules`), and clips now carry `viral_score`/`emotion`/
+`transcript`. Ships the same fake-vs-real pattern as VIDEO/STT — an offline
+`fake` adapter (CI default, canned deterministic spans) plus a real OpenAI
+adapter (`gpt-4o-mini` by default) — see [LLM provider](#llm-provider-llmprovider)
+below. Also ships the `WorkerRunner` lease **heartbeat** (`extend_lease` while
+`handle` is in flight, plus `handle_timeout`), so a long-running, already-paid
+LLM call can never be double-paid by a lease-expiry redelivery.
+
 > Full architecture, seam definitions, and rationale:
 > [`docs/superpowers/specs/2026-07-05-media-platform-foundation-design.md`](docs/superpowers/specs/2026-07-05-media-platform-foundation-design.md)
 > (increment 2 — transcription — adds
-> [`docs/superpowers/specs/2026-07-06-increment-2-transcription-design.md`](docs/superpowers/specs/2026-07-06-increment-2-transcription-design.md))
+> [`docs/superpowers/specs/2026-07-06-increment-2-transcription-design.md`](docs/superpowers/specs/2026-07-06-increment-2-transcription-design.md);
+> increment 3 — LLM clip discovery + lease heartbeat — adds
+> [`docs/superpowers/specs/2026-07-07-increment-3-llm-discovery-design.md`](docs/superpowers/specs/2026-07-07-increment-3-llm-discovery-design.md))
 
 ---
 
@@ -41,11 +55,14 @@ below.
 - Python **3.12+**
 - (Docker path only) Docker + Docker Compose
 - (Real `ffmpeg` VIDEO provider / its gated test only) `ffmpeg` + `ffprobe` on `PATH`
-- (Real `openai` STT provider / its gated test only) an `OPENAI_API_KEY`
+- (Real `openai` STT/LLM providers / their gated tests only) an `OPENAI_API_KEY`
+  — the same key serves both the STT and LLM ports
 
-None of these are needed for the default local run or `pytest -q`: both the
-VIDEO and STT ports default to a deterministic offline fake everywhere except
-the `docker` profile (see [Video/STT providers](#videostt-providers-video--speech-to-text)).
+None of these are needed for the default local run or `pytest -q`: the VIDEO,
+STT, and LLM ports all default to a deterministic offline fake everywhere
+except the `docker` profile (see
+[Video/STT providers](#videostt-providers-video--speech-to-text) and
+[LLM provider](#llm-provider-llmprovider)).
 
 ## Install
 
@@ -176,6 +193,7 @@ profile.
 | Storage     | local-FS (`./storage/local`)                | MinIO                                          |
 | Video (probe/extract-audio) | fake (`fake`, deterministic stub) | FFmpeg (`ffmpeg`, real `ffprobe`/`ffmpeg` subprocesses) |
 | STT (transcribe)            | fake (`fake`, deterministic stub) | OpenAI (`openai`, real Whisper API call)      |
+| LLM (clip discovery)        | fake (`fake`, canned deterministic spans) | OpenAI (`openai`, real `gpt-4o-mini` structured-output call) |
 
 The swap is driven entirely by string knobs in `config/{profile}.yaml` (layered
 over `config/base.yaml`), read once by `load_settings()` / `build_container(settings)`.
@@ -209,18 +227,77 @@ Both real adapters map transient failures (timeouts, rate limits, 5xx,
 connection drops) to `RetryableError` so the `WorkerRunner` backs off and
 retries instead of dead-lettering; a bad request/auth failure is terminal.
 
+### LLM provider (`LlmProvider`)
+
+`config/{profile}.yaml` selects the LLM provider the same way, plus its
+tuning knobs (all live under `llm:`; `clip_rules:`/`workers:` are separate
+top-level sections — see below):
+
+```yaml
+llm:
+  provider: openai        # fake | openai
+  openai_model: gpt-4o-mini
+  temperature: 0.0
+  max_output_tokens: 1500
+  max_input_tokens: 100_000   # prompt-size guard; over budget fails BEFORE any call
+  timeout_s: 120.0
+  sdk_max_retries: 2
+clip_rules:
+  min_clip_s: 15.0
+  max_clip_s: 60.0
+  max_clips: 8
+workers:
+  lease_s: 60.0
+  heartbeat_every_s:        # null -> lease_s / 3
+  handle_timeout_s: 900.0
+```
+
+- **`fake`** (`config/local.yaml`, `config/base.yaml`): `FakeLlmProvider`
+  (`src/vpipe/plugins/llm_fake.py`) returns a canned, schema-validated
+  `ClipSelection` — no network, no cost — what CI and the local profile use.
+- **`openai`** (`config/docker.yaml`): `OpenAiLlmProvider`
+  (`src/vpipe/plugins/llm_openai.py`) calls
+  `AsyncOpenAI().chat.completions.parse(..., response_format=ClipSelection)`.
+  Requires `OPENAI_API_KEY` (the same key that serves the STT port above) —
+  set it in `.env` (see `.env.example`) or export it directly; the container
+  raises `InvariantViolation` at first use if it's empty. `base_url` is also
+  configurable (self-hosted/OpenAI-compatible servers — e.g. vLLM/Ollama — are
+  a config change, not a code change).
+- Every candidate span the LLM returns is deterministically clamped, trimmed,
+  ranked, de-overlapped, and capped on our side
+  (`vpipe.contexts.movies.analysis.validate_candidates`) against `clip_rules`
+  before it can become a `Clip` — an LLM response can never violate the rules.
+  If EVERY candidate is dropped, `MovieAnalysis` raises (a zero-valid-spans
+  result is treated as an operational failure, deliberately — design spec §9);
+  the `movie_analysis` task dead-letters and the movie stays `TRANSCRIBED`
+  (never deadlocks the workflow — see `tests/e2e/test_zero_span_dlq.py`).
+- Resilience taxonomy matches VIDEO/STT: rate limits/timeouts/5xx/connection
+  drops → `RetryableError` (backed off and retried up to `max_retries` times);
+  refusal, content-filter, truncated output, or an invalid/unparseable
+  completion → `LlmOutputError` (terminal); bad request/auth → terminal. Note:
+  a terminal failure dead-letters IMMEDIATELY — on the very first attempt,
+  never redelivered — the same shared DLQ contract every worker uses (see
+  `tests/integration/_taskqueue_contract.py`) — so a persistently-refusing
+  prompt costs exactly one LLM call, not `max_retries + 1` (see
+  `tests/e2e/test_zero_span_dlq.py`, which asserts exactly one paid call
+  before DLQ).
+- `WorkerRunner` heartbeats the lease (`extend_lease` every `lease_s / 3` by
+  default) while a worker's `handle()` is in flight, and enforces
+  `handle_timeout_s` — so a slow-but-legitimate (already-paid) LLM call is
+  never mistaken for a dead worker and double-processed by a redelivery.
+
 ---
 
 ## Tests
 
 ```bash
-# whole suite (242 passed, 6 skipped as of this increment — see below)
+# whole suite (291 passed, 7 skipped as of this increment — see below)
 .venv/bin/python -m pytest -q
 
 # by tier
 .venv/bin/python -m pytest tests/unit -q          # domain invariants, reducer fan-out, retry math
 .venv/bin/python -m pytest tests/integration -q   # queue/repo/outbox/workflow/storage/migration contracts
-.venv/bin/python -m pytest tests/e2e -q           # full slice + crash-injection + cross-tenant isolation
+.venv/bin/python -m pytest tests/e2e -q           # full slice + crash-injection + cross-tenant isolation + zero-span DLQ
 
 # architecture boundary gate (import-linter contracts in pyproject.toml)
 lint-imports
@@ -234,14 +311,19 @@ VPIPE_FFMPEG=1 .venv/bin/python -m pytest tests/integration/test_media_real.py -
 
 # real OpenAI STT adapter — opt-in, requires a live API key (costs money/quota)
 OPENAI_API_KEY=sk-... VPIPE_OPENAI=1 .venv/bin/python -m pytest tests/integration/test_media_real.py -q
+
+# real OpenAI LLM adapter (clip discovery) — opt-in, requires a live API key (costs money/quota)
+OPENAI_API_KEY=sk-... VPIPE_OPENAI=1 .venv/bin/python -m pytest tests/integration/test_llm_real.py -q
 ```
 
 Running just `pytest -q` (no Docker, no `VPIPE_FFMPEG`/`VPIPE_OPENAI`) reports
-`242 passed, 6 skipped` — 4 skips are the Postgres/Redis/MinIO cases in
+`291 passed, 7 skipped` — 4 skips are the Postgres/Redis/MinIO cases in
 `tests/integration/test_docker_adapters.py` (`VPIPE_DOCKER=1` + compose stack
-up), and 2 are the ffmpeg/OpenAI cases in `tests/integration/test_media_real.py`
-above. "Passes only locally" is treated as **not done**: the SQLite and
-Postgres `TaskQueue` contract suites, and the local-FS and MinIO
+up), and 3 are the ffmpeg/OpenAI-STT/OpenAI-LLM cases in
+`tests/integration/test_media_real.py` and `tests/integration/test_llm_real.py`
+above (`VPIPE_OPENAI=1` gates BOTH the STT and LLM real-adapter tests, off the
+same `OPENAI_API_KEY`). "Passes only locally" is treated as **not done**: the
+SQLite and Postgres `TaskQueue` contract suites, and the local-FS and MinIO
 `StorageProvider` contract suites, are both first-class CI targets sharing one
 contract test module each (`tests/integration/_taskqueue_contract.py`,
 `tests/integration/_storage_contract.py`).
@@ -252,17 +334,21 @@ contract test module each (`tests/integration/_taskqueue_contract.py`,
 
 ```
 src/vpipe/
-  core/          domain-agnostic platform: ports/ (the six seams), pipeline
-                 reducer, WorkerRunner, config, ids, events, tenancy, errors
-  contexts/      DDD bounded contexts: movies, clips, tenants (wired into the
-                 slice) + channels/publishing/compliance/analytics (schema-only
-                 stubs for later increments)
+  core/          domain-agnostic platform: ports/ (event bus, task queue,
+                 workflow, repository, plugins, storage, video, stt, llm),
+                 pipeline reducer, WorkerRunner, config, ids, events, tenancy,
+                 errors
+  contexts/      DDD bounded contexts: movies (analysis.py: pure LLM prompt/
+                 validation), clips, tenants (wired into the slice) +
+                 channels/publishing/compliance/analytics (schema-only stubs
+                 for later increments)
   persistence/   shared SQLAlchemy infra: base, engine, unit-of-work, outbox,
                  task_store (sqlite + postgres), workflow_store
   eventbus/      in_memory.py, redis_streams.py adapters
   plugins/       plugin registry + storage adapters (local_fs, minio) +
-                 VIDEO/STT adapters: offline fakes (video_fake, stt_fake) +
-                 real ffmpeg/openai adapters (video_ffmpeg, stt_openai)
+                 VIDEO/STT/LLM adapters: offline fakes (video_fake, stt_fake,
+                 llm_fake) + real ffmpeg/openai adapters (video_ffmpeg,
+                 stt_openai, llm_openai)
   workers/       the slice workers: library_scanner, transcription,
                  movie_analysis, clip_discovery (+ _template.py for the next ~15)
   composition/   the ONLY ring naming concrete adapters: container.py
@@ -363,6 +449,53 @@ against a running `docker compose up -d` stack).
 Current state at the close of increment 2: **242 passed, 6 skipped** (4 are the
 docker-gated adapter tests, `VPIPE_DOCKER=1`; 2 are the ffmpeg/OpenAI gated
 tests above — none run in the default `pytest -q`).
+
+---
+
+## Definition of done — increment 3, LLM clip discovery + lease heartbeat (design spec §8/§10)
+
+- [x] `LlmProvider` port (`core/ports/llm.py`) + `LlmOutputError`; `fake`
+      adapter (CI default, canned deterministic spans) + real `openai` adapter
+      (`gpt-4o-mini`, gated); `base_url` self-host knob (vLLM/Ollama story is a
+      config change, not a code change); usage (`input_tokens`/`output_tokens`)
+      and model logged on every call.
+- [x] `SqliteTaskQueue.extend_lease` (fenced, mirrors ack/nack) + the same 5
+      contract scenarios run against BOTH the SQLite and Postgres queues
+      (closes the previously-untested `PostgresTaskQueue.extend_lease` gap);
+      `WorkerRunner` heartbeats the lease while `handle()` is in flight and
+      enforces `handle_timeout`, with fenced ack/nack on a lost lease — a
+      pre-existing crash-on-lost-lease bug, fixed.
+- [x] Pipeline reducer zero-join guard: a join stage with zero items to join on
+      completes immediately instead of dispatching a stage that can never
+      report back — a pre-existing deadlock, fixed.
+- [x] `CandidateSpan` + `MovieAnalyzed` schema_version 2; `Movie.mark_analyzed`
+      validates before transitioning (guard-first; a dict-coercion bug fixed);
+      clips persist `viral_score`/`emotion`/`transcript` end to end.
+- [x] Pure `contexts/movies/analysis.py`: discovery prompt, token-size guard,
+      and deterministic `validate_candidates` (clamp/trim/drop/rank/de-overlap/
+      cap) — table-driven-tested, no LLM misbehavior can violate `ClipRules`.
+- [x] Real `MovieAnalysis` worker: idempotent (status guard precedes any LLM
+      provider resolution — a redelivery never re-pays for the same movie);
+      `RetryableError`/`LlmOutputError` propagate untouched (retry vs. DLQ stays
+      the `WorkerRunner`'s call); zero valid candidate spans is a terminal,
+      deliberate failure (`tests/e2e/test_zero_span_dlq.py` proves the
+      `movie_analysis` task dead-letters, the movie stays `TRANSCRIBED`, and the
+      workflow never deadlocks — decision #5).
+- [x] Entity-specific repository Protocols relocated out of `core/`; the
+      import-linter `ignore_imports` whitelist is gone — `lint-imports` is green
+      with **zero** `ignore_imports`.
+- [x] `llm`/`clip_rules`/`workers` config knobs (see
+      [LLM provider](#llm-provider-llmprovider) above); e2e green on the fakes
+      with enriched clip assertions (`tests/e2e/test_slice.py`,
+      `tests/e2e/test_crash_injection.py`) plus the zero-span DLQ variant
+      (`tests/e2e/test_zero_span_dlq.py`); gated real-LLM test
+      (`tests/integration/test_llm_real.py`, opt-in via
+      `OPENAI_API_KEY=... VPIPE_OPENAI=1`); this README + `.env.example`
+      updated; full suite green.
+
+Current state at the close of increment 3: **291 passed, 7 skipped** (4 are
+the docker-gated adapter tests, `VPIPE_DOCKER=1`; 3 are the ffmpeg/OpenAI-STT/
+OpenAI-LLM gated tests above — none run in the default `pytest -q`).
 
 ---
 

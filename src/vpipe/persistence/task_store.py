@@ -212,6 +212,18 @@ class SqliteTaskQueue(TaskQueue):
                 row.lease_token = None
                 row.lease_expires_at = None
 
+    async def extend_lease(self, task_id: UUID, lease_token: UUID, by: timedelta) -> None:
+        """Renew a live lease (fenced). Absolute renewal: expiry becomes now + by."""
+        now = self._clock.now()
+        async with self._session_factory() as session:
+            async with session.begin():
+                row = await session.get(TaskORM, task_id)
+                if row is None:
+                    raise InvariantViolation(f"extend_lease: task {task_id} not found")
+                if row.status != TaskStatus.LEASED or row.lease_token != lease_token:
+                    raise InvariantViolation(f"extend_lease: stale lease token for task {task_id}")
+                row.lease_expires_at = now + by
+
     async def nack(
         self, task_id: UUID, lease_token: UUID, *, error: str, retry_in: timedelta | None,
     ) -> None:
@@ -226,7 +238,12 @@ class SqliteTaskQueue(TaskQueue):
                 row.last_error = error
                 row.lease_token = None
                 row.lease_expires_at = None
-                if retry_in is None and row.attempt >= row.max_retries:
+                if retry_in is None:
+                    # Terminal failure: dead-letter immediately. The runner only
+                    # passes retry_in=None for a non-retryable error, or for a
+                    # retryable one that has exhausted max_retries -- either way,
+                    # there is nothing to gain (and a paid API call to lose) by
+                    # re-running the same failure again.
                     row.status = TaskStatus.DEAD
                     _logger.warning(
                         "task.dead_lettered", task_id=str(row.id), worker=row.worker,
@@ -236,4 +253,4 @@ class SqliteTaskQueue(TaskQueue):
                 else:
                     row.status = TaskStatus.PENDING
                     row.attempt += 1
-                    row.available_at = now + (retry_in or timedelta(0))
+                    row.available_at = now + retry_in

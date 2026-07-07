@@ -107,9 +107,9 @@ def test_workflow_engine_abstract_methods_declared() -> None:
 
 # --- Repository / UnitOfWork port tests --------------------------------------
 
+from vpipe.contexts.clips.repository import ClipRepository  # noqa: E402
+from vpipe.contexts.movies.repository import MovieRepository  # noqa: E402
 from vpipe.core.ports.repository import (  # noqa: E402
-    ClipRepository,
-    MovieRepository,
     ProcessedTaskRepository,
     Repository,
     UnitOfWork,

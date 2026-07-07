@@ -95,6 +95,7 @@ class Clip(BaseModel):
         rng: TimeRange,
         viral_score: float | None = None,
         emotion: str | None = None,
+        transcript: str | None = None,
     ) -> Clip:
         """Create a DISCOVERED clip from a validated span, recording ClipDiscovered."""
         now = datetime.now(UTC)
@@ -107,6 +108,7 @@ class Clip(BaseModel):
             duration=rng.duration,
             viral_score=viral_score,
             emotion=emotion,
+            transcript=transcript,
             status=ClipStatus.DISCOVERED,
             created_at=now,
             updated_at=now,
@@ -126,6 +128,7 @@ class Clip(BaseModel):
             tenant_id=tenant_id,
             aggregate_id=clip.id,
             producer=_PRODUCER,
+            schema_version=getattr(event, "schema_version", 1),
         )
         clip._events.append((event, meta))
         return clip

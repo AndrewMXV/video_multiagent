@@ -98,6 +98,7 @@ def make_meta(
     aggregate_id: uuid.UUID,
     producer: str,
     causation_id: uuid.UUID | None = None,
+    schema_version: int = 1,
 ) -> EventMeta:
     """Build an `EventMeta`, threading the run's correlation id (per D3).
 
@@ -106,6 +107,10 @@ def make_meta(
     the single construction site for EventMeta — never set ``correlation_id``
     inline, or each event would get a distinct correlation and the run would no
     longer be reconstructable from one id (spec §8/§10).
+
+    ``schema_version`` defaults to 1 so existing call sites are unaffected;
+    callers whose event body carries its own ``schema_version`` should pass it
+    through so the envelope matches the payload it wraps.
     """
 
     return EventMeta(
@@ -116,4 +121,5 @@ def make_meta(
         causation_id=causation_id,
         producer=producer,
         aggregate_id=aggregate_id,
+        schema_version=schema_version,
     )

@@ -6,9 +6,18 @@ the SAME transaction. Repositories are tenant-scoped (the UoW is built with a
 ``TenantContext``); the SQLAlchemy adapter (T13) enforces ``WHERE tenant_id=:t``
 and stamps ``tenant_id`` on ``add``.
 
-Entity types ``Movie`` / ``Clip`` and the ``AsyncSession`` are referenced only
-under ``TYPE_CHECKING`` so this core port imports nothing from ``contexts/`` and
-carries no hard SQLAlchemy runtime dependency.
+This module is domain-agnostic: it defines only the GENERIC persistence shape
+(``Repository[T]``, ``ProcessedTaskRepository``, ``UnitOfWork``). It carries no
+knowledge of entity types like ``Movie``/``Clip`` and no hard SQLAlchemy runtime
+dependency. Entity-specific repository Protocols (``MovieRepository``,
+``ClipRepository``, ``TranscriptRepository``) and the UnitOfWork subtypes that
+add typed attributes for them (``MoviesUnitOfWork``, ``ClipsUnitOfWork``,
+``PipelineUnitOfWork``) live in their owning contexts
+(``contexts/movies/repository.py``, ``contexts/clips/repository.py``,
+``workers/uow.py``).
+
+The ``AsyncSession`` is referenced only under ``TYPE_CHECKING`` so this core
+port carries no hard SQLAlchemy runtime dependency.
 """
 from __future__ import annotations
 
@@ -18,17 +27,11 @@ from uuid import UUID
 from vpipe.core.events import DomainEvent, EventMeta
 from vpipe.core.tenancy import TenantContext
 
-if TYPE_CHECKING:  # pragma: no cover - typing only, avoids context/sqlalchemy imports at runtime
+if TYPE_CHECKING:  # pragma: no cover - typing only, avoids a hard sqlalchemy import
     from sqlalchemy.ext.asyncio import AsyncSession
-
-    from vpipe.contexts.clips.domain import Clip
-    from vpipe.contexts.movies.domain import Movie, TranscriptRecord
 
 __all__ = [
     "Repository",
-    "MovieRepository",
-    "ClipRepository",
-    "TranscriptRepository",
     "ProcessedTaskRepository",
     "UnitOfWork",
 ]
@@ -54,37 +57,6 @@ class Repository(Protocol[T]):
 
 
 @runtime_checkable
-class MovieRepository(Repository["Movie"], Protocol):
-    """Movie aggregate repository."""
-
-    async def get_by_source_path(self, path: str) -> Movie | None:
-        """Load the tenant's movie by source_path; None if absent."""
-        ...
-
-
-@runtime_checkable
-class ClipRepository(Repository["Clip"], Protocol):
-    """Clip aggregate repository."""
-
-    async def list_for_movie(self, movie_id: UUID) -> list[Clip]:
-        """List all clips for a movie within the current tenant."""
-        ...
-
-
-@runtime_checkable
-class TranscriptRepository(Protocol):
-    """Transcript record repository (one per movie, per tenant)."""
-
-    async def add(self, rec: TranscriptRecord) -> TranscriptRecord:
-        """Persist a new transcript record, stamping tenant_id from the UoW scope."""
-        ...
-
-    async def get_for_movie(self, movie_id: UUID) -> TranscriptRecord | None:
-        """Load the tenant's transcript record for a movie; None if absent."""
-        ...
-
-
-@runtime_checkable
 class ProcessedTaskRepository(Protocol):
     """Dedup marker store used by the WorkerRunner for effectively-once effects."""
 
@@ -99,16 +71,16 @@ class ProcessedTaskRepository(Protocol):
 
 @runtime_checkable
 class UnitOfWork(Protocol):
-    """Transactional boundary holding tenant-scoped repositories + outbox buffer.
+    """Transactional boundary holding tenant scope + outbox buffer.
 
     ``commit()`` stages buffered events into the outbox and commits state + outbox
-    + follow-ups + dedup marker in ONE atomic transaction.
+    + follow-ups + dedup marker in ONE atomic transaction. Entity-specific
+    repositories (``movies``, ``clips``, ``transcripts``) are added by the
+    context-owned subtypes (see module docstring); a worker's ``ctx.uow`` is
+    typed here but duck-types those attributes at the call site.
     """
 
     tenant: TenantContext
-    movies: MovieRepository
-    clips: ClipRepository
-    transcripts: TranscriptRepository
     processed_tasks: ProcessedTaskRepository
 
     @property

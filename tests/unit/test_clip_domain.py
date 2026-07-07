@@ -83,6 +83,18 @@ def test_discover_records_event_and_sets_fields() -> None:
     assert clip.pull_events() == []
 
 
+def test_discover_with_transcript_sets_field_and_event() -> None:
+    tenant = new_tenant_id()
+    movie = new_movie_id()
+    clip = Clip.discover(
+        tenant, movie, TimeRange(1.0, 20.0),
+        viral_score=0.5, emotion="joy", transcript="what was said",
+    )
+    assert clip.transcript == "what was said"
+    [(ev, _meta)] = clip.pull_events()
+    assert ev.transcript == "what was said"   # event built AT construction, not stale
+
+
 def test_discovered_clips_share_one_correlation_id() -> None:
     # D3: make_meta threads one correlation across every clip discovered on the run.
     tenant = new_tenant_id()

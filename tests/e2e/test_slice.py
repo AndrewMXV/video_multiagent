@@ -41,10 +41,20 @@ async def test_slice_movie_to_clips_end_to_end(slice_env):
     assert await env.transcript_record_exists(movie_id)
     assert await env.get_object("media", f"transcripts/{movie_id}.json")
 
-    # exactly two clips discovered (spans [10,25] and [60,78] from the stub analysis)
-    clips = await env.list_clips(movie_id)
+    # exactly two clips discovered, carrying the FakeLlm-derived enrichment end
+    # to end (viral_score/emotion/transcript survive LLM -> validate_candidates
+    # -> DiscoverClips -> Clip persistence, unmangled).
+    clips = sorted(await env.list_clips(movie_id), key=lambda c: c.start_time)
     assert len(clips) == 2
     assert all(c.status is ClipStatus.DISCOVERED for c in clips)
+    assert [(c.start_time, c.end_time) for c in clips] == [(0.0, 16.0), (30.0, 48.0)]
+    assert clips[0].viral_score == 0.9 and clips[0].emotion == "joy"
+    assert clips[0].transcript == "This is a fake transcript. It is deterministic for tests."
+    assert clips[1].viral_score == 0.7 and clips[1].emotion == "surprise"
+    assert clips[1].transcript is None  # no overlapping segments -> excerpt "" -> None
+
+    # movie.analyzed v2 observability landed on the aggregate (movie.meta).
+    assert movie.meta["analysis"]["reasons"]
 
     # every dispatched task succeeded (commit-before-ack, no DLQ)
     statuses = await env.task_statuses()

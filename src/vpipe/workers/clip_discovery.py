@@ -11,7 +11,10 @@ from __future__ import annotations
 
 from typing import ClassVar
 
+from pydantic import ValidationError
+
 from vpipe.contexts.clips.application import DiscoverClips
+from vpipe.contexts.movies.integration import CandidateSpan
 from vpipe.core.errors import InvariantViolation
 from vpipe.core.events import DomainEvent, EventMeta
 from vpipe.core.ids import MovieId
@@ -32,10 +35,13 @@ class ClipDiscovery(Worker):
         movie = await ctx.uow.movies.get(movie_id)
         if movie is None:
             raise InvariantViolation(f"clip_discovery: movie {movie_id} not found")
-        raw_spans = task.payload.get("candidate_spans", [])
-        spans: list[tuple[float, float]] = [
-            (float(start), float(end)) for start, end in raw_spans
-        ]
+        raw = task.payload.get("candidate_spans", [])
+        try:
+            spans = [CandidateSpan.model_validate(s) for s in raw]
+        except ValidationError as exc:
+            raise InvariantViolation(
+                f"clip_discovery: invalid candidate_spans payload: {exc}"
+            ) from exc
         clips = await self._use_case.execute(ctx.uow, movie, spans)
         events: list[tuple[DomainEvent, EventMeta]] = []
         for clip in clips:

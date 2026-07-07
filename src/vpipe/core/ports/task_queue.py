@@ -111,8 +111,9 @@ class TaskQueue(ABC):
         error: str,
         retry_in: timedelta | None,
     ) -> None:
-        """Requeue after ``retry_in`` (bumping attempt), or dead-letter when
-        ``retry_in`` is None and attempts are exhausted. Fencing-checked."""
+        """Requeue after ``retry_in`` (bumping attempt), or dead-letter
+        IMMEDIATELY when ``retry_in`` is None — the caller decides terminality;
+        a terminal failure costs exactly one attempt. Fencing-checked."""
         raise NotImplementedError
 
     async def extend_lease(self, task_id: UUID, lease_token: UUID, by: timedelta) -> None:

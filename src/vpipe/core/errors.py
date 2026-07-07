@@ -14,6 +14,7 @@ __all__ = [
     "InvariantViolation",
     "InvalidStateTransition",
     "CrossTenantAccess",
+    "LlmOutputError",
 ]
 
 
@@ -39,3 +40,11 @@ class InvalidStateTransition(VpipeError):
 
 class CrossTenantAccess(VpipeError):
     """An operation attempted to read or write data belonging to another tenant."""
+
+
+class LlmOutputError(VpipeError):
+    """LLM produced unusable output (refusal, content filter, truncation, schema-invalid).
+
+    Terminal by design — retrying a refusal or an undersized output budget
+    re-pays for the same failure, so the runner dead-letters it.
+    """

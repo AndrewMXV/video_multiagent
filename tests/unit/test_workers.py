@@ -13,12 +13,15 @@ import pytest
 import structlog
 
 from vpipe.contexts.clips.domain import Clip
-from vpipe.contexts.movies.domain import Movie, MovieStatus
+from vpipe.contexts.movies.analysis import ClipCandidate, ClipSelection
+from vpipe.contexts.movies.domain import Movie, MovieStatus, TranscriptRecord
 from vpipe.core.clock import FixedClock
-from vpipe.core.errors import InvariantViolation, ProviderNotFound
+from vpipe.core.errors import InvariantViolation, LlmOutputError, ProviderNotFound, RetryableError
 from vpipe.core.events import DomainEvent, EventMeta
 from vpipe.core.ids import MovieId, TenantId
+from vpipe.core.ports.llm import LlmUsage, StructuredCompletion
 from vpipe.core.ports.plugins import ProviderKind
+from vpipe.core.ports.stt import Transcript, TranscriptSegment
 from vpipe.core.ports.task_queue import LeasedTask
 from vpipe.core.tenancy import TenantContext
 from vpipe.core.worker import WorkerContext
@@ -67,6 +70,18 @@ class FakeClipRepo:
         return [c for c in self._by_id.values() if c.movie_id == movie_id]
 
 
+class FakeTranscriptRepo:
+    def __init__(self) -> None:
+        self._store: dict[MovieId, TranscriptRecord] = {}
+
+    async def add(self, rec: TranscriptRecord) -> TranscriptRecord:
+        self._store[rec.movie_id] = rec
+        return rec
+
+    async def get_for_movie(self, movie_id: MovieId) -> TranscriptRecord | None:
+        return self._store.get(movie_id)
+
+
 class FakeProcessedTasks:
     def __init__(self) -> None:
         self._seen: set[str] = set()
@@ -83,6 +98,7 @@ class FakeUnitOfWork:
         self.tenant = tenant
         self.movies = FakeMovieRepo(tenant)
         self.clips = FakeClipRepo(tenant)
+        self.transcripts = FakeTranscriptRepo()
         self.processed_tasks = FakeProcessedTasks()
         self.events: list[tuple[DomainEvent, EventMeta]] = []
         self.committed = False
@@ -122,9 +138,13 @@ class _FakeStorageWithObject:
 
 
 class FakeResolver:
-    def __init__(self, *, video: object | None = None, storage: object | None = None) -> None:
+    def __init__(
+        self, *, video: object | None = None, storage: object | None = None,
+        llm: object | None = None,
+    ) -> None:
         self._storage = storage if storage is not None else FakeStorage()
         self._video = video
+        self._llm = llm
         self.resolved: list[ProviderKind] = []
 
     def resolve(self, kind: ProviderKind, name: str | None = None) -> object:
@@ -133,6 +153,8 @@ class FakeResolver:
             return self._storage
         if kind is ProviderKind.VIDEO and self._video is not None:
             return self._video
+        if kind is ProviderKind.LLM and self._llm is not None:
+            return self._llm
         raise ProviderNotFound(f"no fake provider for {kind}")
 
 
@@ -231,6 +253,16 @@ async def test_register_movie_commits_movie_and_event():
 # --------------------------------------------------------------------------- #
 # DiscoverClips use-case                                                       #
 # --------------------------------------------------------------------------- #
+def _candidate_spans(*pairs: tuple[float, float]):
+    """Build CandidateSpan fixtures (movies' wire model) satisfying clips' SpanView."""
+    from vpipe.contexts.movies.integration import CandidateSpan
+
+    return [
+        CandidateSpan(start=start, end=end, viral_score=0.5, emotion="joy", excerpt="")
+        for start, end in pairs
+    ]
+
+
 async def test_discover_clips_builds_one_clip_per_span():
     from vpipe.contexts.clips.application import DiscoverClips
 
@@ -239,7 +271,8 @@ async def test_discover_clips_builds_one_clip_per_span():
     uow = FakeUnitOfWork(tenant)
     await uow.movies.add(movie)
 
-    clips = await DiscoverClips().execute(uow, movie, [(10.0, 25.0), (60.0, 78.0)])
+    spans = _candidate_spans((10.0, 25.0), (60.0, 78.0))
+    clips = await DiscoverClips().execute(uow, movie, spans)
 
     assert len(clips) == 2
     assert all(isinstance(c, Clip) for c in clips)
@@ -255,7 +288,7 @@ async def test_discover_clips_rejects_span_beyond_movie_duration():
     await uow.movies.add(movie)
 
     with pytest.raises(InvariantViolation):
-        await DiscoverClips().execute(uow, movie, [(10.0, 60.0)])
+        await DiscoverClips().execute(uow, movie, _candidate_spans((10.0, 60.0)))
 
 
 async def test_discover_clips_skips_already_discovered_spans():
@@ -267,11 +300,12 @@ async def test_discover_clips_skips_already_discovered_spans():
     await uow.movies.add(movie)
     use_case = DiscoverClips()
 
-    first = await use_case.execute(uow, movie, [(10.0, 25.0), (60.0, 78.0)])
+    spans = _candidate_spans((10.0, 25.0), (60.0, 78.0))
+    first = await use_case.execute(uow, movie, spans)
     for clip in first:
         await uow.clips.add(clip)
 
-    again = await use_case.execute(uow, movie, [(10.0, 25.0), (60.0, 78.0)])
+    again = await use_case.execute(uow, movie, spans)
     assert again == []                                # nothing new to discover
 
 
@@ -359,44 +393,158 @@ async def test_library_scanner_idempotent_on_already_scanned():
 # --------------------------------------------------------------------------- #
 # MovieAnalysis worker                                                         #
 # --------------------------------------------------------------------------- #
-async def test_movie_analysis_marks_analyzed_with_two_spans():
+class _CountingLlm:
+    """Fake LlmProvider that counts calls -- proves the never-re-pay guarantee."""
+
+    def __init__(
+        self, selection: ClipSelection | None = None, raises: Exception | None = None,
+    ) -> None:
+        self.calls = 0
+        self._selection = selection
+        self._raises = raises
+
+    async def complete_structured(self, messages, *, schema, **_kw):  # noqa: ARG002
+        self.calls += 1
+        if self._raises:
+            raise self._raises
+        return StructuredCompletion(
+            output=self._selection, usage=LlmUsage(input_tokens=100, output_tokens=20),
+            model="stub",
+        )
+
+
+def _selection_two_spans() -> ClipSelection:
+    return ClipSelection(dominant_emotion="joy", candidates=[
+        ClipCandidate(start=0.0, end=16.0, viral_score=0.9, emotion="joy", reason="hook"),
+        ClipCandidate(start=30.0, end=48.0, viral_score=0.7, emotion="surprise", reason="twist"),
+    ])
+
+
+_TRANSCRIPT_KEY = "transcripts/fake.json"
+_UNSET = object()   # distinguishes "no transcript_record kwarg given" from an explicit None
+
+
+def _fake_transcript_bytes() -> bytes:
+    """A tiny transcript whose segments overlap both `_selection_two_spans` spans."""
+    transcript = Transcript(
+        language="en",
+        text="hello world plot twist",
+        segments=[
+            TranscriptSegment(start=0.0, end=20.0, text="hello world"),
+            TranscriptSegment(start=30.0, end=50.0, text="plot twist"),
+        ],
+    )
+    return transcript.model_dump_json().encode("utf-8")
+
+
+def _transcribed_env(
+    *, llm: object, transcript_record: TranscriptRecord | None = _UNSET,  # type: ignore[assignment]
+    duration: float = 90.0,
+) -> tuple[Movie, WorkerContext, object]:
+    """A TRANSCRIBED movie + ctx wired with a fake LLM resolver and a transcript
+    object sitting in fake storage. Pass ``transcript_record=None`` explicitly
+    to simulate a movie with no persisted TranscriptRecord (terminal error case);
+    omit it to get a record that matches the storage fixture's key."""
+    tenant = TenantContext(tenant_id=TenantId(str(uuid4())))
+    movie = make_transcribed_movie(tenant, duration=duration)
+    uow = FakeUnitOfWork(tenant)
+    uow.movies._store[movie.id] = movie
+    if transcript_record is _UNSET:
+        transcript_record = TranscriptRecord(
+            id=uuid4(), tenant_id=tenant.tenant_id, movie_id=movie.id,
+            language="en", segment_count=2, bucket="media", key=_TRANSCRIPT_KEY,
+            created_at=datetime(2026, 7, 5, tzinfo=UTC),
+        )
+    if transcript_record is not None:
+        uow.transcripts._store[movie.id] = transcript_record
+    resolver = FakeResolver(
+        storage=_FakeStorageWithObject(_TRANSCRIPT_KEY, _fake_transcript_bytes()),
+        llm=llm,
+    )
+    ctx = make_ctx(uow, resolver)
+    return movie, ctx, llm
+
+
+def _analyzed_env(*, llm: object) -> tuple[Movie, WorkerContext, object]:
+    """An already-ANALYZED movie + ctx wired the same way (idempotency case)."""
+    movie, ctx, llm = _transcribed_env(llm=llm)
+    movie.mark_analyzed({
+        "scene_count": 2, "dominant_emotion": "joy",
+        "candidate_spans": _candidate_spans((10.0, 25.0), (60.0, 78.0)),
+    })
+    movie.pull_events()          # drop movie.analyzed from setup
+    return movie, ctx, llm
+
+
+def _task_for(movie: Movie) -> LeasedTask:
+    return make_task("movie_analysis", movie.id, tenant_id=movie.tenant_id)
+
+
+async def test_movie_analysis_happy_path_enriched_event_and_meta() -> None:
     from vpipe.workers.movie_analysis import MovieAnalysis
 
-    tenant = TenantContext(tenant_id=TenantId(str(uuid4())))
-    movie = make_transcribed_movie(tenant, duration=120.0)
-    uow = FakeUnitOfWork(tenant)
-    await uow.movies.add(movie)
-    ctx = make_ctx(uow)
-    task = make_task("movie_analysis", movie.id, tenant_id=tenant.tenant_id)
+    movie, ctx, llm = _transcribed_env(llm=_CountingLlm(selection=_selection_two_spans()))
+    result = await MovieAnalysis().handle(_task_for(movie), ctx)
 
-    result = await MovieAnalysis().handle(task, ctx)
-
-    reloaded = await uow.movies.get(movie.id)
-    assert reloaded.status == MovieStatus.ANALYZED
-    assert len(result.events) == 1
-    event, _meta = result.events[0]
-    assert event.event_type == "movie.analyzed"
-    assert "movie_id" in _payload_of(event)              # D2
-    assert len(event.candidate_spans) == 2
-    assert event.dominant_emotion == "joy"
+    assert movie.status is MovieStatus.ANALYZED
+    [(ev, _)] = [e for e in result.events if e[0].event_type == "movie.analyzed"]
+    assert "movie_id" in _payload_of(ev)                  # D2
+    assert len(ev.candidate_spans) == 2 and ev.candidate_spans[0].viral_score == 0.9
+    assert ev.candidate_spans[0].excerpt          # derived from transcript segments
+    assert movie.meta["analysis"]["model"] == "stub"
+    assert movie.meta["analysis"]["reasons"] == ["hook", "twist"]
+    assert llm.calls == 1
     assert result.followups == []
 
 
-async def test_movie_analysis_runs_on_transcribed_movie():
-    """After T3 inserts TRANSCRIBED, analysis must run on a TRANSCRIBED movie."""
+async def test_movie_analysis_idempotent_skip_never_touches_llm() -> None:
     from vpipe.workers.movie_analysis import MovieAnalysis
 
-    tenant = TenantContext(tenant_id=TenantId(str(uuid4())))
-    movie = make_transcribed_movie(tenant, duration=120.0)
-    uow = FakeUnitOfWork(tenant)
-    await uow.movies.add(movie)
-    ctx = make_ctx(uow)
-    task = make_task("movie_analysis", movie.id, tenant_id=tenant.tenant_id)
+    movie, ctx, llm = _analyzed_env(llm=_CountingLlm(selection=_selection_two_spans()))
+    result = await MovieAnalysis().handle(_task_for(movie), ctx)
 
-    result = await MovieAnalysis().handle(task, ctx)
+    assert result.events == [] and llm.calls == 0     # the never-re-pay guarantee
+    assert movie.status is MovieStatus.ANALYZED        # unchanged, no re-transition
 
-    assert movie.status.value == "analyzed"
-    assert any(e.event_type == "movie.analyzed" for e, _ in result.events)
+
+async def test_movie_analysis_missing_transcript_record_is_terminal() -> None:
+    from vpipe.workers.movie_analysis import MovieAnalysis
+
+    movie, ctx, _ = _transcribed_env(llm=_CountingLlm(), transcript_record=None)
+    with pytest.raises(InvariantViolation):
+        await MovieAnalysis().handle(_task_for(movie), ctx)
+
+
+async def test_movie_analysis_retryable_and_output_errors_propagate() -> None:
+    from vpipe.workers.movie_analysis import MovieAnalysis
+
+    movie, ctx, _ = _transcribed_env(llm=_CountingLlm(raises=RetryableError("429")))
+    with pytest.raises(RetryableError):
+        await MovieAnalysis().handle(_task_for(movie), ctx)
+
+    movie2, ctx2, _ = _transcribed_env(llm=_CountingLlm(raises=LlmOutputError("refused")))
+    with pytest.raises(LlmOutputError):
+        await MovieAnalysis().handle(_task_for(movie2), ctx2)
+
+
+async def test_movie_analysis_all_invalid_candidates_is_terminal() -> None:
+    from vpipe.workers.movie_analysis import MovieAnalysis
+
+    bad = ClipSelection(dominant_emotion="joy", candidates=[
+        ClipCandidate(start=0.0, end=5.0, viral_score=0.9, emotion="joy", reason="too short"),
+    ])
+    movie, ctx, _ = _transcribed_env(llm=_CountingLlm(selection=bad))
+    with pytest.raises(InvariantViolation, match="no valid candidate spans"):
+        await MovieAnalysis().handle(_task_for(movie), ctx)
+
+
+async def test_movie_analysis_oversized_prompt_fails_before_llm() -> None:
+    from vpipe.workers.movie_analysis import MovieAnalysis
+
+    movie, ctx, llm = _transcribed_env(llm=_CountingLlm(selection=_selection_two_spans()))
+    with pytest.raises(InvariantViolation):
+        await MovieAnalysis(max_input_tokens=1).handle(_task_for(movie), ctx)
+    assert llm.calls == 0
 
 
 async def test_movie_analysis_skips_scanned_but_not_yet_transcribed():
@@ -418,32 +566,15 @@ async def test_movie_analysis_skips_scanned_but_not_yet_transcribed():
     assert result.followups == []
 
 
-async def test_movie_analysis_idempotent_on_already_analyzed():
-    from vpipe.workers.movie_analysis import MovieAnalysis
-
-    tenant = TenantContext(tenant_id=TenantId(str(uuid4())))
-    movie = make_transcribed_movie(tenant, duration=120.0)
-    movie.mark_analyzed({
-        "scene_count": 2, "dominant_emotion": "joy",
-        "candidate_spans": [(10.0, 25.0), (60.0, 78.0)],
-    })
-    movie.pull_events()                       # drop movie.analyzed from setup
-    uow = FakeUnitOfWork(tenant)
-    await uow.movies.add(movie)
-    ctx = make_ctx(uow)
-    task = make_task("movie_analysis", movie.id, tenant_id=tenant.tenant_id)
-
-    result = await MovieAnalysis().handle(task, ctx)
-
-    reloaded = await uow.movies.get(movie.id)
-    assert reloaded.status == MovieStatus.ANALYZED      # unchanged, no re-transition
-    assert result.events == []
-    assert result.followups == []
-
-
 # --------------------------------------------------------------------------- #
 # ClipDiscovery worker                                                         #
 # --------------------------------------------------------------------------- #
+_CLIP_DISCOVERY_SPANS = [
+    {"start": 10.0, "end": 25.0, "viral_score": 0.9, "emotion": "joy", "excerpt": "aa"},
+    {"start": 60.0, "end": 78.0, "viral_score": 0.4, "emotion": "awe", "excerpt": ""},
+]
+
+
 async def test_clip_discovery_creates_two_clips_and_events():
     from vpipe.workers.clip_discovery import ClipDiscovery
 
@@ -454,7 +585,7 @@ async def test_clip_discovery_creates_two_clips_and_events():
     ctx = make_ctx(uow)
     task = make_task(
         "clip_discovery", movie.id,
-        payload={"candidate_spans": [[10.0, 25.0], [60.0, 78.0]]},
+        payload={"candidate_spans": _CLIP_DISCOVERY_SPANS},
         tenant_id=tenant.tenant_id,
     )
 
@@ -484,7 +615,7 @@ async def test_clip_discovery_is_idempotent_under_redelivery():
     ctx = make_ctx(uow)
     task = make_task(
         "clip_discovery", movie.id,
-        payload={"candidate_spans": [[10.0, 25.0], [60.0, 78.0]]},
+        payload={"candidate_spans": _CLIP_DISCOVERY_SPANS},
         tenant_id=tenant.tenant_id,
     )
     worker = ClipDiscovery()
@@ -495,6 +626,48 @@ async def test_clip_discovery_is_idempotent_under_redelivery():
     stored = await uow.clips.list_for_movie(movie.id)
     assert len(stored) == 2                    # no duplicate clips
     assert result2.events == []                # no duplicate clip.discovered events
+
+
+async def test_clip_discovery_persists_enrichment():
+    from vpipe.workers.clip_discovery import ClipDiscovery
+
+    tenant = TenantContext(tenant_id=TenantId(str(uuid4())))
+    movie = make_scanned_movie(tenant, duration=120.0)
+    uow = FakeUnitOfWork(tenant)
+    await uow.movies.add(movie)
+    ctx = make_ctx(uow)
+    task = make_task(
+        "clip_discovery", movie.id,
+        payload={"candidate_spans": _CLIP_DISCOVERY_SPANS},
+        tenant_id=tenant.tenant_id,
+    )
+
+    result = await ClipDiscovery().handle(task, ctx)
+
+    stored = sorted(await uow.clips.list_for_movie(movie.id), key=lambda c: c.start_time)
+    assert stored[0].viral_score == 0.9
+    assert stored[0].emotion == "joy"
+    assert stored[0].transcript == "aa"
+    assert stored[1].transcript is None         # excerpt "" -> None
+    assert len(result.events) == 2
+
+
+async def test_clip_discovery_rejects_legacy_tuple_payload():
+    from vpipe.workers.clip_discovery import ClipDiscovery
+
+    tenant = TenantContext(tenant_id=TenantId(str(uuid4())))
+    movie = make_scanned_movie(tenant, duration=120.0)
+    uow = FakeUnitOfWork(tenant)
+    await uow.movies.add(movie)
+    ctx = make_ctx(uow)
+    task = make_task(
+        "clip_discovery", movie.id,
+        payload={"candidate_spans": [[10.0, 25.0]]},
+        tenant_id=tenant.tenant_id,
+    )
+
+    with pytest.raises(InvariantViolation):
+        await ClipDiscovery().handle(task, ctx)
 
 
 # --------------------------------------------------------------------------- #

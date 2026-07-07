@@ -58,12 +58,6 @@ addopts = "-ra"
 [tool.importlinter]
 root_packages = ["vpipe"]
 
-# NOTE: core/ports/repository.py references the entity types Movie/Clip (and the
-# TranscriptRecord it will hold) ONLY under `if TYPE_CHECKING:` — purely to type the
-# repository Protocol generics. These are runtime-clean (no context/SQLAlchemy import
-# executes at runtime), so `ignore_imports` whitelists exactly those type-only edges.
-# Fast-follow: relocate the entity-specific repository Protocols out of core so the
-# whitelist is unnecessary.
 [[tool.importlinter.contracts]]
 name = "core is domain-agnostic (imports no outer ring)"
 type = "forbidden"
@@ -77,10 +71,6 @@ forbidden_modules = [
     "vpipe.persistence",
     "vpipe.eventbus",
 ]
-ignore_imports = [
-    "vpipe.core.ports.repository -> vpipe.contexts.movies.domain",
-    "vpipe.core.ports.repository -> vpipe.contexts.clips.domain",
-]
 
 [[tool.importlinter.contracts]]
 name = "bounded contexts are mutually independent"
@@ -93,10 +83,6 @@ modules = [
     "vpipe.contexts.publishing",
     "vpipe.contexts.compliance",
     "vpipe.contexts.analytics",
-]
-ignore_imports = [
-    "vpipe.core.ports.repository -> vpipe.contexts.movies.domain",
-    "vpipe.core.ports.repository -> vpipe.contexts.clips.domain",
 ]
 
 [[tool.importlinter.contracts]]
@@ -118,4 +104,5 @@ forbidden_modules = [
     "vpipe.persistence.task_store_postgres",
     "vpipe.plugins.video_ffmpeg",
     "vpipe.plugins.stt_openai",
+    "vpipe.plugins.llm_openai",
 ]

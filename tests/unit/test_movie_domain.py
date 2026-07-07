@@ -5,13 +5,17 @@ import pytest
 from pydantic import ValidationError
 
 from vpipe.contexts.movies.domain import Movie, MovieStatus
+from vpipe.contexts.movies.integration import CandidateSpan
 from vpipe.core.errors import InvalidStateTransition, InvariantViolation
 from vpipe.core.ids import new_tenant_id
+
+_SPAN = {"start": 10.0, "end": 25.0, "viral_score": 0.8, "emotion": "joy", "excerpt": "hello"}
+_SPAN_2 = {"start": 60.0, "end": 78.0, "viral_score": 0.5, "emotion": "sadness", "excerpt": "world"}
 
 _ANALYSIS = {
     "scene_count": 12,
     "dominant_emotion": "joy",
-    "candidate_spans": [(10.0, 25.0), (60.0, 78.0)],
+    "candidate_spans": [_SPAN, _SPAN_2],
     "language": "en",
 }
 
@@ -43,6 +47,14 @@ def _register() -> Movie:
         language="en",
         source_path="/library/bbb.mp4",
     )
+
+
+def _transcribed_movie() -> Movie:
+    """A movie carried REGISTERED -> SCANNED -> TRANSCRIBED, ready for mark_analyzed."""
+    movie = _register()
+    movie.mark_scanned(120.0)
+    movie.mark_transcribed(**_TRANSCRIPT)
+    return movie
 
 
 def test_register_records_movie_added() -> None:
@@ -160,3 +172,43 @@ def test_mark_transcribed_rejects_bad_input_without_transitioning() -> None:
     with pytest.raises(InvariantViolation):
         m.mark_transcribed(bucket="", key="k", language="en", segment_count=1)
     assert m.status is MovieStatus.SCANNED  # unchanged
+
+
+def test_mark_analyzed_accepts_dict_and_instance_spans() -> None:
+    m = _transcribed_movie()  # existing helper (REGISTERED->SCANNED->TRANSCRIBED)
+    m.pull_events()
+    m.mark_analyzed({**_ANALYSIS, "candidate_spans": [CandidateSpan.model_validate(_SPAN), _SPAN]})
+    [(ev, _meta)] = m.pull_events()
+    assert ev.event_type == "movie.analyzed" and ev.schema_version == 2
+    assert all(isinstance(s, CandidateSpan) for s in ev.candidate_spans)
+    assert ev.candidate_spans[0].excerpt == "hello"
+
+
+def test_mark_analyzed_rejects_malformed_span_without_transitioning() -> None:
+    m = _transcribed_movie()
+    with pytest.raises(InvariantViolation):
+        # legacy tuple span: loud failure, not silent coercion
+        m.mark_analyzed({**_ANALYSIS, "candidate_spans": [(10.0, 25.0)]})
+    assert m.status is MovieStatus.TRANSCRIBED  # guard-first: no transition
+
+
+def test_mark_analyzed_envelope_schema_version_matches_event() -> None:
+    """The EventMeta envelope must agree with the event body it wraps (v2)."""
+    m = _register()
+    [(_added_ev, added_meta)] = m.pull_events()
+    assert added_meta.schema_version == 1  # movie.added stays v1
+
+    m.mark_scanned(120.0)
+    m.mark_transcribed(**_TRANSCRIPT)
+    m.pull_events()
+    m.mark_analyzed(_ANALYSIS)
+    [(ev, meta)] = m.pull_events()
+    assert ev.event_type == "movie.analyzed" and ev.schema_version == 2
+    assert meta.schema_version == 2
+
+
+def test_mark_analyzed_allows_empty_spans() -> None:
+    # The DOMAIN stays permissive (zero-clip policy lives in the worker).
+    m = _transcribed_movie()
+    m.mark_analyzed({**_ANALYSIS, "candidate_spans": []})
+    assert m.status is MovieStatus.ANALYZED

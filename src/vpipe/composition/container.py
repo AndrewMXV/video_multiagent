@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from vpipe.composition.registry import (
     EVENT_BUS_ADAPTERS,
+    LLM_FACTORIES,
     STORAGE_FACTORIES,
     STT_FACTORIES,
     TASK_QUEUE_ADAPTERS,
@@ -136,6 +137,33 @@ def _stt_default(settings: Settings) -> tuple[str, BaseModel]:
     raise ProviderNotFound(f"stt provider {provider!r} is not available in this build")
 
 
+def _llm_default(settings: Settings) -> tuple[str, BaseModel]:
+    """Build the ``(name, config)`` default for the LLM provider kind.
+
+    ``fake`` takes no config; ``openai`` needs the real ``OpenAiLlmConfig``
+    carrying the API key/model/tuning knobs read from ``Settings``. The empty
+    ``api_key`` guard lives in ``OpenAiLlmFactory.create`` and fires at
+    resolve-time, not here.
+    """
+    provider = settings.llm.provider
+    if provider == "fake":
+        from vpipe.plugins.llm_fake import FakeLlmConfig
+
+        return provider, FakeLlmConfig()
+    if provider == "openai":
+        from vpipe.plugins.llm_openai import OpenAiLlmConfig
+
+        return provider, OpenAiLlmConfig(
+            api_key=settings.llm.openai_api_key or "",
+            model=settings.llm.openai_model,
+            temperature=settings.llm.temperature,
+            max_output_tokens=settings.llm.max_output_tokens,
+            timeout_s=settings.llm.timeout_s,
+            sdk_max_retries=settings.llm.sdk_max_retries,
+        )
+    raise ProviderNotFound(f"llm provider {provider!r} is not available in this build")
+
+
 async def build_container(settings: Settings) -> tuple[AppContainer, AsyncExitStack]:
     """Wire the whole graph from config; return the container + teardown stack."""
     stack = AsyncExitStack()
@@ -159,7 +187,7 @@ async def build_container(settings: Settings) -> tuple[AppContainer, AsyncExitSt
     )(settings, session_factory, queue, clock)
 
     registry: PluginRegistry = InMemoryPluginRegistry()
-    for factory in (*STORAGE_FACTORIES, *VIDEO_FACTORIES, *STT_FACTORIES):
+    for factory in (*STORAGE_FACTORIES, *VIDEO_FACTORIES, *STT_FACTORIES, *LLM_FACTORIES):
         registry.register(factory)
 
     storage_name, storage_config = _storage_default(settings)
@@ -171,6 +199,7 @@ async def build_container(settings: Settings) -> tuple[AppContainer, AsyncExitSt
         ProviderKind.STORAGE: (storage_name, storage_config),
         ProviderKind.VIDEO: _video_default(settings),
         ProviderKind.STT: _stt_default(settings),
+        ProviderKind.LLM: _llm_default(settings),
     }
 
     def resolver_factory(tenant: TenantContext) -> ProviderResolver:
@@ -198,5 +227,6 @@ async def build_container(settings: Settings) -> tuple[AppContainer, AsyncExitSt
         storage=settings.storage.provider,
         video=settings.video.provider,
         stt=settings.stt.provider,
+        llm=settings.llm.provider,
     )
     return container, stack

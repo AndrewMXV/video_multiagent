@@ -7,6 +7,8 @@ WorkerRunners in a loop until the workflow is terminal and no tasks remain actio
 """
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
@@ -129,6 +131,18 @@ class SliceEnv:
             result = await session.execute(select(TaskORM.status))
             return list(result.scalars().all())
 
+    async def task_row(self, worker: str) -> TaskORM | None:
+        """The (single) task row dispatched for ``worker``, or ``None``.
+
+        Used to assert dead-lettering (status + ``last_error``), which
+        `task_statuses()` alone cannot express.
+        """
+        async with self.container.session_factory() as session:
+            result = await session.execute(
+                select(TaskORM).where(TaskORM.worker == worker)
+            )
+            return result.scalars().first()
+
     def _storage(self, tenant_ctx: TenantContext | None = None) -> StorageProvider:
         """Tenant-scoped storage exactly as the workers see it.
 
@@ -225,9 +239,15 @@ class SliceEnv:
         return self._crash["fired"]
 
 
-@pytest_asyncio.fixture
-async def platform(tmp_path):
-    """Build a local-profile container on an isolated temp DB + storage root."""
+@asynccontextmanager
+async def _build_platform(tmp_path: Any) -> AsyncIterator[Platform]:
+    """Build a local-profile container on an isolated temp DB + storage root.
+
+    A reusable async-context-manager version of the ``platform`` fixture body,
+    so a test that needs a NON-default wiring (e.g. the zero-span DLQ e2e case,
+    which monkeypatches the LLM default BEFORE the container is built) can
+    drive it directly instead of through the fixture.
+    """
     configure_logging(json=False)
     db_path = tmp_path / "e2e.db"
     root = tmp_path / "storage"
@@ -263,8 +283,18 @@ async def platform(tmp_path):
 
 
 @pytest_asyncio.fixture
-async def slice_env(platform):
-    """A SliceEnv: FastAPI test client + relay + one runner per registered worker."""
+async def platform(tmp_path):
+    """Build a local-profile container on an isolated temp DB + storage root."""
+    async with _build_platform(tmp_path) as p:
+        yield p
+
+
+@asynccontextmanager
+async def _build_slice_env(platform: Platform) -> AsyncIterator[SliceEnv]:
+    """A SliceEnv: FastAPI test client + relay + one runner per registered worker.
+
+    Reusable async-context-manager version of the ``slice_env`` fixture body.
+    """
     container = platform.container
     logger = get_logger("e2e.runner")
     clock = SystemClock()
@@ -299,3 +329,9 @@ async def slice_env(platform):
             logger=logger,
         )
     app.dependency_overrides.clear()
+
+
+@pytest_asyncio.fixture
+async def slice_env(platform):
+    async with _build_slice_env(platform) as env:
+        yield env

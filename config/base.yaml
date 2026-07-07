@@ -17,3 +17,9 @@ video:
 stt:
   provider: fake
   openai_model: whisper-1
+llm:
+  provider: fake
+clip_rules:
+  min_clip_s: 15
+  max_clip_s: 60
+  max_clips: 8

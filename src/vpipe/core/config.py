@@ -83,6 +83,39 @@ class SttSettings(BaseModel):
     )
 
 
+class LlmSettings(BaseModel):
+    """LLM provider selector plus OpenAI-specific knobs (LLM port)."""
+
+    provider: Literal["fake", "openai"] = "fake"
+    openai_model: str = "gpt-4o-mini"
+    # Read from the plain ``OPENAI_API_KEY`` env var when not set via config; a
+    # nested ``VPIPE_LLM__OPENAI_API_KEY`` or YAML value still takes precedence.
+    openai_api_key: str | None = Field(
+        default_factory=lambda: os.environ.get("OPENAI_API_KEY")
+    )
+    temperature: float = 0.0
+    max_output_tokens: int = 1500
+    max_input_tokens: int = 100_000
+    timeout_s: float = 120.0
+    sdk_max_retries: int = 2
+
+
+class ClipRulesSettings(BaseModel):
+    """Deterministic candidate-clip filtering rules (consumed by MovieAnalysis)."""
+
+    min_clip_s: float = 15.0
+    max_clip_s: float = 60.0
+    max_clips: int = 8
+
+
+class WorkerRuntimeSettings(BaseModel):
+    """Runner knobs shared by every worker process (lease/heartbeat/timeout)."""
+
+    lease_s: float = 60.0
+    heartbeat_every_s: float | None = None  # None -> lease/3
+    handle_timeout_s: float = 900.0
+
+
 class Settings(BaseSettings):
     """Top-level settings; nested sections map to config sub-trees."""
 
@@ -101,6 +134,9 @@ class Settings(BaseSettings):
     storage: StorageSettings = StorageSettings()
     video: VideoSettings = VideoSettings()
     stt: SttSettings = SttSettings()
+    llm: LlmSettings = LlmSettings()
+    clip_rules: ClipRulesSettings = ClipRulesSettings()
+    workers: WorkerRuntimeSettings = WorkerRuntimeSettings()
 
     @classmethod
     def settings_customise_sources(

@@ -95,7 +95,37 @@ async def _expired_lease_is_reclaimed(make_queue: MakeQueue) -> None:
         await queue.ack(first.id, first.lease_token)
 
 
-async def _nack_retries_then_dead_letters(make_queue: MakeQueue) -> None:
+async def _nack_terminal_dead_letters_immediately(make_queue: MakeQueue) -> None:
+    """retry_in=None is the TERMINAL signal: dead-letter on the very first
+
+    attempt, regardless of max_retries. This is what makes a non-retryable
+    failure (e.g. a terminal LLM refusal) cost exactly one paid call instead
+    of silently burning through `max_retries` redeliveries first.
+    """
+    queue, clock = await make_queue()
+    tenant = new_tenant_id()
+    spec = TaskSpec(
+        tenant_id=tenant, worker="scanner", entity_type="movie",
+        entity_id="m1", max_retries=5,
+    )
+    await queue.enqueue(spec)
+
+    first = (await queue.dequeue("scanner", lease=timedelta(seconds=60)))[0]
+    assert first.attempt == 0
+    # Terminal failure: retry_in=None dead-letters immediately -- attempt 0,
+    # nowhere near max_retries (5).
+    await queue.nack(first.id, first.lease_token, error="fatal", retry_in=None)
+
+    clock.advance(timedelta(seconds=600))
+    assert await queue.dequeue("scanner", lease=timedelta(seconds=60)) == []
+
+
+async def _nack_retryable_retries_then_dead_letters_at_exhaustion(make_queue: MakeQueue) -> None:
+    """Retryable failures (retry_in set) requeue with backoff; the runner only
+
+    switches to retry_in=None once attempt >= max_retries, at which point the
+    queue dead-letters. This mirrors WorkerRunner._fail's exhaustion path.
+    """
     queue, clock = await make_queue()
     tenant = new_tenant_id()
     spec = TaskSpec(
@@ -115,11 +145,72 @@ async def _nack_retries_then_dead_letters(make_queue: MakeQueue) -> None:
 
     second = (await queue.dequeue("scanner", lease=timedelta(seconds=60)))[0]
     assert second.attempt == 1  # nack bumped the attempt
-    # attempt (1) >= max_retries (1) and retry_in is None -> dead-letter, never retried.
+    # Runner has exhausted retries (attempt 1 >= max_retries 1) so it now
+    # passes retry_in=None -> dead-letter, never retried again.
     await queue.nack(second.id, second.lease_token, error="fatal", retry_in=None)
 
     clock.advance(timedelta(seconds=600))
     assert await queue.dequeue("scanner", lease=timedelta(seconds=60)) == []
+
+
+async def _extend_lease_prolongs_lease(make_queue: MakeQueue) -> None:
+    queue, clock = await make_queue()
+    tenant = uuid4()
+    await queue.enqueue(TaskSpec(tenant_id=tenant, worker="w", entity_type="movie", entity_id="m1"))
+    [leased] = await queue.dequeue("w", lease=timedelta(seconds=30))
+    clock.advance(timedelta(seconds=20))
+    await queue.extend_lease(leased.id, leased.lease_token, by=timedelta(seconds=30))
+    clock.advance(timedelta(seconds=15))          # past original t=35, inside extended t=50
+    assert await queue.dequeue("w", lease=timedelta(seconds=30)) == []
+    clock.advance(timedelta(seconds=20))          # past extended expiry (t=55)
+    [reclaimed] = await queue.dequeue("w", lease=timedelta(seconds=30))
+    assert reclaimed.id == leased.id and reclaimed.attempt == leased.attempt + 1
+    assert reclaimed.lease_token != leased.lease_token
+
+
+async def _extend_lease_wrong_token_rejected(make_queue: MakeQueue) -> None:
+    queue, clock = await make_queue()
+    tenant = uuid4()
+    await queue.enqueue(TaskSpec(tenant_id=tenant, worker="w", entity_type="movie", entity_id="m1"))
+    [leased] = await queue.dequeue("w", lease=timedelta(seconds=30))
+    with pytest.raises(InvariantViolation):
+        await queue.extend_lease(leased.id, uuid4(), by=timedelta(seconds=60))
+    clock.advance(timedelta(seconds=31))          # original expiry unchanged -> reclaimable
+    [reclaimed] = await queue.dequeue("w", lease=timedelta(seconds=30))
+    assert reclaimed.id == leased.id
+
+
+async def _extend_lease_after_reclaim_rejected(make_queue: MakeQueue) -> None:
+    queue, clock = await make_queue()
+    tenant = uuid4()
+    await queue.enqueue(TaskSpec(tenant_id=tenant, worker="w", entity_type="movie", entity_id="m1"))
+    [first] = await queue.dequeue("w", lease=timedelta(seconds=30))
+    clock.advance(timedelta(seconds=31))
+    [second] = await queue.dequeue("w", lease=timedelta(seconds=30))  # reclaims, new token
+    assert second.lease_token != first.lease_token
+    with pytest.raises(InvariantViolation):
+        await queue.extend_lease(first.id, first.lease_token, by=timedelta(seconds=60))
+
+
+async def _extend_lease_on_terminal_task_rejected(make_queue: MakeQueue) -> None:
+    queue, _clock = await make_queue()
+    tenant = uuid4()
+    await queue.enqueue(TaskSpec(tenant_id=tenant, worker="w", entity_type="movie", entity_id="m1"))
+    [leased] = await queue.dequeue("w", lease=timedelta(seconds=30))
+    await queue.ack(leased.id, leased.lease_token)
+    with pytest.raises(InvariantViolation):
+        await queue.extend_lease(leased.id, leased.lease_token, by=timedelta(seconds=60))
+
+
+async def _extend_lease_expired_but_unreclaimed_succeeds(make_queue: MakeQueue) -> None:
+    # Reclamation is lazy (inside dequeue): a lease is live until reclaimed.
+    queue, clock = await make_queue()
+    tenant = uuid4()
+    await queue.enqueue(TaskSpec(tenant_id=tenant, worker="w", entity_type="movie", entity_id="m1"))
+    [leased] = await queue.dequeue("w", lease=timedelta(seconds=30))
+    clock.advance(timedelta(seconds=45))          # expired, but NO intervening dequeue
+    await queue.extend_lease(leased.id, leased.lease_token, by=timedelta(seconds=30))
+    assert await queue.dequeue("w", lease=timedelta(seconds=30)) == []  # live again
 
 
 async def taskqueue_contract_tests(make_queue: MakeQueue) -> None:
@@ -128,4 +219,10 @@ async def taskqueue_contract_tests(make_queue: MakeQueue) -> None:
     await _duplicate_idempotency_key_is_noop(make_queue)
     await _ack_with_wrong_token_is_rejected(make_queue)
     await _expired_lease_is_reclaimed(make_queue)
-    await _nack_retries_then_dead_letters(make_queue)
+    await _nack_terminal_dead_letters_immediately(make_queue)
+    await _nack_retryable_retries_then_dead_letters_at_exhaustion(make_queue)
+    await _extend_lease_prolongs_lease(make_queue)
+    await _extend_lease_wrong_token_rejected(make_queue)
+    await _extend_lease_after_reclaim_rejected(make_queue)
+    await _extend_lease_on_terminal_task_rejected(make_queue)
+    await _extend_lease_expired_but_unreclaimed_succeeds(make_queue)

@@ -33,3 +33,16 @@ def test_load_settings_docker_profile() -> None:
     assert settings.event_bus.backend == "redis"
     assert settings.event_bus.url == "redis://localhost:6379/0"
     assert settings.storage.region == "us-east-1"
+
+
+def test_settings_have_llm_clip_rules_and_worker_knobs() -> None:
+    s = load_settings("local")
+    assert s.llm.provider == "fake" and s.llm.openai_model == "gpt-4o-mini"
+    assert s.clip_rules.max_clips == 8 and s.clip_rules.min_clip_s == 15.0
+    assert s.workers.lease_s == 60.0 and s.workers.handle_timeout_s == 900.0
+
+
+def test_docker_profile_selects_openai_llm() -> None:
+    settings = load_settings("docker")
+    assert settings.llm.provider == "openai"
+    assert settings.llm.openai_model == "gpt-4o-mini"

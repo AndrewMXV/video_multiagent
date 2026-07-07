@@ -10,9 +10,17 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    ValidationError,
+    field_validator,
+)
 
 from vpipe.contexts.movies.integration import (
+    CandidateSpan,
     MovieAdded,
     MovieAnalyzed,
     MovieScanned,
@@ -172,15 +180,17 @@ class Movie(BaseModel):
         )
 
     def mark_analyzed(self, summary: dict) -> None:
-        """Transition SCANNED → ANALYZED, recording ``movie.analyzed``."""
+        """Transition TRANSCRIBED → ANALYZED, recording ``movie.analyzed``."""
         for key in ("scene_count", "dominant_emotion", "candidate_spans"):
             if key not in summary:
                 raise InvariantViolation(f"summary missing required key {key!r} for mark_analyzed")
         try:
             scene_count = int(summary["scene_count"])
             dominant_emotion = str(summary["dominant_emotion"])
-            candidate_spans = [tuple(span) for span in summary["candidate_spans"]]
-        except (TypeError, ValueError) as exc:
+            candidate_spans = [
+                CandidateSpan.model_validate(s) for s in summary["candidate_spans"]
+            ]
+        except (TypeError, ValueError, ValidationError) as exc:
             raise InvariantViolation(
                 f"summary has invalid field types for mark_analyzed: {exc}"
             ) from exc
@@ -227,6 +237,7 @@ class Movie(BaseModel):
             tenant_id=self.tenant_id,
             aggregate_id=self.id,
             producer=_PRODUCER,
+            schema_version=getattr(event, "schema_version", 1),
         )
         self._events.append((event, meta))
 
