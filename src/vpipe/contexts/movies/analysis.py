@@ -99,7 +99,13 @@ def validate_candidates(
         if end - start < rules.min_clip_s:
             continue                                 # DROP: never pad with unselected content
         score = min(1.0, max(0.0, c.viral_score))
-        cleaned.append((round(start, 3), round(end, 3), score, c.emotion))
+        # Round AFTER clamping can lift end back above movie_duration by up to
+        # 0.5ms (e.g. 582.366621 -> 582.367), tripping the strict downstream
+        # guard (clips-side: span.end > movie.duration). Re-clamp post-round so
+        # the post-condition end <= movie_duration survives the cosmetic round.
+        cleaned.append(
+            (round(start, 3), min(round(end, 3), movie_duration), score, c.emotion)
+        )
 
     cleaned.sort(key=lambda t: (-t[2], t[0], t[1]))  # total deterministic order
     kept: list[tuple[float, float, float, str]] = []

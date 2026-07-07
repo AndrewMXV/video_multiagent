@@ -75,3 +75,40 @@ def test_clip_pipeline_has_branding_stage() -> None:
     assert branding.on_event == "clip.branded"
     assert branding.fan_out_from_join is True
     assert branding.entity_type == "clip"
+
+
+def test_llm_default_threads_base_url_from_settings() -> None:
+    """VPIPE_LLM__OPENAI_BASE_URL must reach OpenAiLlmConfig (NVIDIA NIM/vLLM seam)."""
+    from vpipe.composition.container import _llm_default
+    from vpipe.core.config import load_settings
+
+    settings = load_settings("local")
+    settings.llm.provider = "openai"
+    settings.llm.openai_api_key = "test-key"
+    settings.llm.openai_model = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+    settings.llm.openai_base_url = "https://integrate.api.nvidia.com/v1"
+
+    name, cfg = _llm_default(settings)
+
+    assert name == "openai"
+    assert cfg.base_url == "https://integrate.api.nvidia.com/v1"
+    assert cfg.model == "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+
+
+def test_stt_default_builds_whisper_local_config() -> None:
+    """provider=whisper_local must build WhisperLocalSttConfig from settings knobs."""
+    from vpipe.composition.container import _stt_default
+    from vpipe.core.config import load_settings
+    from vpipe.plugins.stt_whisper_local import WhisperLocalSttConfig
+
+    settings = load_settings("local")
+    settings.stt.provider = "whisper_local"
+    settings.stt.whisper_model = "small"
+    settings.stt.whisper_device = "cpu"
+    settings.stt.whisper_compute_type = "int8"
+
+    name, cfg = _stt_default(settings)
+
+    assert name == "whisper_local"
+    assert isinstance(cfg, WhisperLocalSttConfig)
+    assert (cfg.model_size, cfg.device, cfg.compute_type) == ("small", "cpu", "int8")

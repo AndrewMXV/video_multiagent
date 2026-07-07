@@ -39,3 +39,10 @@ local.db-shm
 uv.lock
 .import_linter_cache/
 .import_linter_cache
+
+# local real-run artifacts and user media dropped into the repo root
+.local-run/
+/storage/
+/*.mp4
+/*.jpg
+/*.png

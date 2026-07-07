@@ -134,6 +134,14 @@ def _stt_default(settings: Settings) -> tuple[str, BaseModel]:
             api_key=settings.stt.openai_api_key or "",
             model=settings.stt.openai_model,
         )
+    if provider == "whisper_local":
+        from vpipe.plugins.stt_whisper_local import WhisperLocalSttConfig
+
+        return provider, WhisperLocalSttConfig(
+            model_size=settings.stt.whisper_model,
+            device=settings.stt.whisper_device,
+            compute_type=settings.stt.whisper_compute_type,
+        )
     raise ProviderNotFound(f"stt provider {provider!r} is not available in this build")
 
 
@@ -156,6 +164,7 @@ def _llm_default(settings: Settings) -> tuple[str, BaseModel]:
         return provider, OpenAiLlmConfig(
             api_key=settings.llm.openai_api_key or "",
             model=settings.llm.openai_model,
+            base_url=settings.llm.openai_base_url,
             temperature=settings.llm.temperature,
             max_output_tokens=settings.llm.max_output_tokens,
             timeout_s=settings.llm.timeout_s,

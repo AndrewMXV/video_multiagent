@@ -113,3 +113,28 @@ def test_guard_prompt_size() -> None:
     guard_prompt_size(msgs, max_input_tokens=10_000)   # fine
     with pytest.raises(InvariantViolation):
         guard_prompt_size(msgs, max_input_tokens=1)
+
+
+def test_validate_candidates_never_exceeds_duration_after_rounding() -> None:
+    """Regression (first real run): clamp-then-round pushed end ABOVE duration.
+
+    movie_duration=582.366621; a candidate ending at/after the movie end gets
+    clamped to duration, then round(., 3) lifts it to 582.367 — 0.4ms past the
+    end — and the clips-side guard (s.end > movie.duration) kills the task.
+    The post-condition is: every returned span satisfies end <= duration.
+    """
+    duration = 582.366621
+    selection = ClipSelection(
+        dominant_emotion="surprise",
+        candidates=[
+            ClipCandidate(
+                start=560.0, end=600.0, viral_score=0.9, emotion="surprise", reason="t"
+            ),
+        ]
+    )
+    result = validate_candidates(
+        selection, movie_duration=duration, rules=ClipRules(), segments=[]
+    )
+    assert result, "span should survive validation"
+    for span in result:
+        assert span.end <= duration, f"span end {span.end} exceeds duration {duration}"

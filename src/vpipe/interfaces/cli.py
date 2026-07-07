@@ -154,6 +154,62 @@ def run_worker(worker_type: str, poll: float = 1.0, lease: float | None = None) 
     asyncio.run(_run())
 
 
+@app.command("run-all")
+def run_all(poll: float = 1.0) -> None:
+    """Run the WHOLE local stack in one process: relay + engine + every worker.
+
+    The local profile's event bus is in-memory, so relay/engine/workers must
+    share ONE process (and one bus) — separate ``run-relay``/``run-engine``
+    processes only compose on a cross-process bus (the docker profile's Redis
+    Streams). This is the local real-run entrypoint used by
+    ``scripts/run-local.sh``.
+    """
+    configure_logging(json=True)
+
+    async def _run() -> None:
+        settings = load_settings()
+        container, stack = await build_container(settings)
+        try:
+            await container.bus.start()
+            await subscribe_workflow_engine(container)
+            relay = build_outbox_relay(container)
+
+            registry = build_worker_registry(container)
+            async with container.session_factory() as session:
+                tenant = await seed_default_tenant(session)
+                await session.commit()
+            tenant_ctx = TenantContext(tenant_id=TenantId(str(tenant.id)))
+
+            runners = [
+                WorkerRunner(
+                    worker=worker,
+                    queue=container.queue,
+                    uow_factory=container.uow_factory,
+                    resolver=container.resolver_factory(tenant_ctx),
+                    clock=SystemClock(),
+                    retry=RetryPolicy(base=timedelta(seconds=1), cap=timedelta(seconds=60)),
+                    logger=get_logger(f"vpipe.worker.{worker_type}"),
+                    lease=timedelta(seconds=settings.workers.lease_s),
+                    heartbeat_every=(
+                        timedelta(seconds=settings.workers.heartbeat_every_s)
+                        if settings.workers.heartbeat_every_s
+                        else None
+                    ),
+                    handle_timeout=timedelta(seconds=settings.workers.handle_timeout_s),
+                )
+                for worker_type, worker in registry.items()
+            ]
+            _logger.info("run_all.started", workers=sorted(registry), poll_s=poll)
+            await asyncio.gather(
+                relay.run_forever(timedelta(seconds=poll)),
+                *(r.run_forever(timedelta(seconds=poll)) for r in runners),
+            )
+        finally:
+            await stack.aclose()
+
+    asyncio.run(_run())
+
+
 async def _file_chunks(path: Path) -> AsyncIterator[bytes]:
     """Yield ``path`` in fixed-size chunks so large media never loads fully."""
     with path.open("rb") as fh:

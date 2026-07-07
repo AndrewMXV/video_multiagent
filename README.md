@@ -256,6 +256,62 @@ The swap is driven entirely by string knobs in `config/{profile}.yaml` (layered
 over `config/base.yaml`), read once by `load_settings()` / `build_container(settings)`.
 See design spec §9.
 
+## Real run — an actual video through the whole pipeline (no Docker)
+
+The local profile + real providers turn a source movie into branded,
+subtitled 9:16 Shorts end-to-end. Everything is env config over the same code
+CI runs (nested keys use `VPIPE_<SECTION>__<KEY>`):
+
+```bash
+pip install -e ".[dev,whisper]"        # whisper extra = local faster-whisper STT
+
+export APP_PROFILE=local
+export VPIPE_VIDEO__PROVIDER=ffmpeg                # real cut/render/burn/overlay
+export VPIPE_STT__PROVIDER=whisper_local           # self-host STT, precise timestamps
+export VPIPE_STT__WHISPER_MODEL=base               # tiny|base|small|... (CPU int8 default)
+export VPIPE_LLM__PROVIDER=openai                  # the OpenAI-COMPATIBLE adapter...
+export VPIPE_LLM__OPENAI_BASE_URL=https://integrate.api.nvidia.com/v1   # ...pointed at NVIDIA NIM
+export VPIPE_LLM__OPENAI_MODEL=nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
+export VPIPE_LLM__OPENAI_API_KEY=nvapi-...         # your NVIDIA key (never commit it)
+export VPIPE_LLM__MAX_OUTPUT_TOKENS=4096           # reasoning models think in tokens
+
+vpipe migrate && vpipe seed
+
+# one-time per tenant: provision the branding logo (PNG) into tenant storage
+# (a dedicated upload-asset CLI ships with the channels increment; for now the
+#  documented manual step is a direct put into the local-FS storage root)
+ffmpeg -i your_logo.jpg storage/local/media/t/<tenant_id>/assets/logo.png
+
+scripts/run-local.sh start             # ONE process: vpipe run-all (relay + engine + all 7 workers)
+vpipe ingest ./your_video.mp4 --title "My Video"
+# ... watch .local-run/logs/run-all.log; when the workflow completes:
+ls storage/local/media/t/<tenant_id>/renders/
+#   <clip>.mp4          clean 9:16 render      (increment 4)
+#   <clip>.sub.mp4      + burned captions      (increment 5)
+#   <clip>.branded.mp4  + logo watermark       (increment 6) <- the final artifact
+scripts/run-local.sh stop
+```
+
+> **Why one process (`vpipe run-all`)?** The local profile's event bus is
+> in-memory: relay, engine, and workers must share a process for events to
+> flow (found the hard way — separate `run-relay`/`run-engine` processes each
+> get their own bus and the trigger event dies inside the relay). The SQLite
+> task queue IS cross-process, but the bus is the constraint; the docker
+> profile (Redis Streams) is the multi-process path. The separate
+> `run-relay`/`run-engine`/`run-worker` commands remain for that profile.
+
+> **Why local whisper and not the NVIDIA omni model for STT?** Tested
+> empirically (2026-07-08) against `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning`
+> on `integrate.api.nvidia.com`: TEXT chat + structured output are solid (that
+> path is our LLM provider), but the AUDIO input path proved non-deterministic —
+> the same small WAV payload was heard correctly once, then answered with
+> "I'm unable to listen to audio"/hallucinated content on identical retries,
+> and real speech chunks (any size 3s–60s, wav/mp3) returned NOSPEECH. An
+> STT stage can't be built on that today. `whisper_local` (faster-whisper) is
+> the planned self-host adapter arriving early: free, offline, and its segment
+> timestamps are exactly what subtitle burn-in needs. Revisit the omni audio
+> path when the endpoint stabilizes — it's a one-knob swap back.
+
 ### Video/STT providers (`VIDEO` / `SpeechToText`)
 
 `config/{profile}.yaml` selects a provider per port, exactly like storage/event
@@ -265,7 +321,7 @@ bus/task queue:
 video:
   provider: ffmpeg        # fake | ffmpeg
 stt:
-  provider: openai         # fake | openai
+  provider: openai         # fake | openai | whisper_local
   openai_model: whisper-1
 ```
 
@@ -279,6 +335,15 @@ stt:
   calls `AsyncOpenAI().audio.transcriptions.create(..., response_format="verbose_json")`.
   Requires `OPENAI_API_KEY` — set it in `.env` (see `.env.example`) or export it
   directly; the container raises `InvariantViolation` at first use if it's empty.
+- **`whisper_local`**: `WhisperLocalSttProvider` (`src/vpipe/plugins/stt_whisper_local.py`)
+  — the first SELF-HOST model adapter: faster-whisper running locally (CPU by
+  default, `int8`), no API key and no network at inference time (weights
+  download once from the HF Hub into `~/.cache/huggingface`). Precise segment
+  timestamps straight from whisper — exactly what the subtitle stage wants.
+  Requires the optional extra: `pip install -e ".[whisper]"`. Knobs:
+  `stt.whisper_model` (`tiny`/`base`/`small`/…), `stt.whisper_device`,
+  `stt.whisper_compute_type`. Selecting it without the package installed is a
+  terminal config error at first use (`InvariantViolation`), not import-time.
 
 Both real adapters map transient failures (timeouts, rate limits, 5xx,
 connection drops) to `RetryableError` so the `WorkerRunner` backs off and
@@ -294,8 +359,11 @@ top-level sections — see below):
 llm:
   provider: openai        # fake | openai
   openai_model: gpt-4o-mini
+  openai_base_url:        # null -> api.openai.com; ANY OpenAI-compatible endpoint
+                          # (NVIDIA NIM, vLLM, Ollama) is pure config, e.g.
+                          # https://integrate.api.nvidia.com/v1
   temperature: 0.0
-  max_output_tokens: 1500
+  max_output_tokens: 1500 # reasoning models spend tokens thinking: raise to ~4096
   max_input_tokens: 100_000   # prompt-size guard; over budget fails BEFORE any call
   timeout_s: 120.0
   sdk_max_retries: 2
@@ -317,9 +385,13 @@ workers:
   `AsyncOpenAI().chat.completions.parse(..., response_format=ClipSelection)`.
   Requires `OPENAI_API_KEY` (the same key that serves the STT port above) —
   set it in `.env` (see `.env.example`) or export it directly; the container
-  raises `InvariantViolation` at first use if it's empty. `base_url` is also
-  configurable (self-hosted/OpenAI-compatible servers — e.g. vLLM/Ollama — are
-  a config change, not a code change).
+  raises `InvariantViolation` at first use if it's empty. `openai_base_url`
+  points the SAME adapter at any OpenAI-compatible endpoint — NVIDIA NIM
+  (`https://integrate.api.nvidia.com/v1` + an `nvapi-…` key), vLLM, Ollama —
+  a config change, not a code change. Verified against NVIDIA NIM
+  (`nvidia/nemotron-3-nano-omni-30b-a3b-reasoning`): structured output via
+  `response_format: json_schema` works with our full `ClipSelection` schema;
+  reasoning tokens count toward `max_output_tokens`, so raise it to ~4096.
 - Every candidate span the LLM returns is deterministically clamped, trimmed,
   ranked, de-overlapped, and capped on our side
   (`vpipe.contexts.movies.analysis.validate_candidates`) against `clip_rules`

@@ -128,3 +128,11 @@ async def test_build_outbox_relay_returns_relay(tmp_path) -> None:
         assert isinstance(relay, OutboxRelay)
     finally:
         await stack.aclose()
+
+
+def test_cli_exposes_run_all_command() -> None:
+    """run-all is the single-process local real-run entrypoint (in-memory bus)."""
+    from vpipe.interfaces.cli import app
+
+    names = {c.name for c in app.registered_commands}
+    assert "run-all" in names

@@ -138,3 +138,28 @@ async def test_openai_transcribes_sample(tmp_path) -> None:
     )
     t = await provider.transcribe(_FIX / "sample.mp3")
     assert t.text.strip() and t.segments
+
+
+whisper_only = pytest.mark.skipif(
+    os.environ.get("VPIPE_WHISPER") != "1",
+    reason="set VPIPE_WHISPER=1 (and pip install -e '.[whisper]') to run the local whisper test",
+)
+
+
+@whisper_only
+async def test_whisper_local_transcribes_sample() -> None:
+    """Real faster-whisper run: model loads and returns a well-formed Transcript.
+
+    The sample fixture's audio is a synthetic ding (no speech), so the assertion
+    is structural: a Transcript comes back with a language and a (possibly
+    empty) segments list — the model load + inference path is what's gated here.
+    """
+    pytest.importorskip("faster_whisper")
+    from vpipe.plugins.stt_whisper_local import WhisperLocalSttConfig, WhisperLocalSttProvider
+
+    provider = WhisperLocalSttProvider(
+        WhisperLocalSttConfig(model_size="tiny", device="cpu", compute_type="int8")
+    )
+    transcript = await provider.transcribe(_FIX / "sample.mp4")
+    assert isinstance(transcript.language, str) and transcript.language
+    assert isinstance(transcript.segments, list)

@@ -72,15 +72,20 @@ class VideoSettings(BaseModel):
 
 
 class SttSettings(BaseModel):
-    """Speech-to-text provider selector plus OpenAI-specific knobs (STT port)."""
+    """Speech-to-text provider selector plus per-provider knobs (STT port)."""
 
-    provider: Literal["fake", "openai"] = "fake"
+    provider: Literal["fake", "openai", "whisper_local"] = "fake"
     openai_model: str = "whisper-1"
     # Read from the plain ``OPENAI_API_KEY`` env var when not set via config; a
     # nested ``VPIPE_STT__OPENAI_API_KEY`` or YAML value still takes precedence.
     openai_api_key: str | None = Field(
         default_factory=lambda: os.environ.get("OPENAI_API_KEY")
     )
+    # whisper_local (self-host faster-whisper) knobs; requires the optional
+    # ``whisper`` dependency extra (``pip install -e ".[whisper]"``).
+    whisper_model: str = "base"
+    whisper_device: str = "cpu"
+    whisper_compute_type: str = "int8"
 
 
 class LlmSettings(BaseModel):
@@ -93,6 +98,9 @@ class LlmSettings(BaseModel):
     openai_api_key: str | None = Field(
         default_factory=lambda: os.environ.get("OPENAI_API_KEY")
     )
+    # Any OpenAI-COMPATIBLE endpoint (NVIDIA NIM, vLLM, Ollama, ...): the same
+    # adapter pointed elsewhere purely by config — the alt-provider/self-host seam.
+    openai_base_url: str | None = None
     temperature: float = 0.0
     max_output_tokens: int = 1500
     max_input_tokens: int = 100_000

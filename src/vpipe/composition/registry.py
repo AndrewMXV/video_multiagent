@@ -27,6 +27,7 @@ from vpipe.plugins.storage_local_fs import LocalFsStorageFactory
 from vpipe.plugins.storage_minio import MinioStorageFactory
 from vpipe.plugins.stt_fake import FakeSttFactory
 from vpipe.plugins.stt_openai import OpenAiSttFactory
+from vpipe.plugins.stt_whisper_local import WhisperLocalSttFactory
 from vpipe.plugins.video_fake import FakeVideoFactory
 from vpipe.plugins.video_ffmpeg import FfmpegVideoFactory
 
@@ -101,7 +102,11 @@ STORAGE_FACTORIES: list[PluginFactory] = [LocalFsStorageFactory(), MinioStorageF
 # untouched, exactly like the storage/event-bus/task-queue tables above.
 VIDEO_FACTORIES: list[PluginFactory] = [FakeVideoFactory(), FfmpegVideoFactory()]
 
-STT_FACTORIES: list[PluginFactory] = [FakeSttFactory(), OpenAiSttFactory()]
+STT_FACTORIES: list[PluginFactory] = [
+    FakeSttFactory(),
+    OpenAiSttFactory(),
+    WhisperLocalSttFactory(),
+]
 
 # LLM factory table (T11): offline fake ships in every build; OpenAI is
 # gated behind config (empty api_key raises at resolve-time, not import-time).
