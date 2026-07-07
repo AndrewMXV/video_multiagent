@@ -25,3 +25,9 @@ stages:
     fan_out: false
     fan_out_from_join: true
     entity_type: clip
+  - name: subtitle
+    worker: subtitle
+    on_event: clip.subtitled
+    fan_out: false
+    fan_out_from_join: true
+    entity_type: clip

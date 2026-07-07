@@ -10,10 +10,10 @@ control plane, a multi-tenant schema, and a config-driven `PipelineConfig` —
 plus **one thin vertical slice** wired end-to-end through it:
 
 ```
-MovieAdded → LibraryScanner → Transcription → MovieAnalysis (LLM) → ClipDiscovery → clip.discovered ×N → VideoCutter ×N → clip.rendered
+MovieAdded → LibraryScanner → Transcription → MovieAnalysis (LLM) → ClipDiscovery → clip.discovered ×N → VideoCutter ×N → clip.rendered ×N → Subtitle ×N → clip.subtitled
 ```
 
-Only 5 of the eventual ~18 workers exist — every external capability sits
+Only 6 of the eventual ~18 workers exist — every external capability sits
 behind a port (`core/ports/`), so the remaining workers and providers drop in
 against stable seams without touching this code. The same builder
 (`build_container`) wires the FastAPI app, every CLI process, and the tests —
@@ -48,7 +48,9 @@ LLM call can never be double-paid by a lease-expiry redelivery.
 > increment 3 — LLM clip discovery + lease heartbeat — adds
 > [`docs/superpowers/specs/2026-07-07-increment-3-llm-discovery-design.md`](docs/superpowers/specs/2026-07-07-increment-3-llm-discovery-design.md);
 > increment 4 — video render pipeline — adds
-> [`docs/superpowers/specs/2026-07-07-increment-4-video-render-design.md`](docs/superpowers/specs/2026-07-07-increment-4-video-render-design.md))
+> [`docs/superpowers/specs/2026-07-07-increment-4-video-render-design.md`](docs/superpowers/specs/2026-07-07-increment-4-video-render-design.md);
+> increment 5 — subtitles — adds
+> [`docs/superpowers/specs/2026-07-07-increment-5-subtitles-design.md`](docs/superpowers/specs/2026-07-07-increment-5-subtitles-design.md))
 
 **Increment 4** completes the vertical slice with the `VideoCutter` worker: when
 the discovery join completes, each collected clip fans out its own render task
@@ -64,6 +66,20 @@ dispatches one task per clip (reducer + `fan_out_from_join` in the
 semantics per clip, and a terminal render failure (DEAD posture) dead-lettering
 that clip's task while leaving the workflow RUNNING — workflow-level failure
 policy (coordinated cleanup/retry) is a later increment.
+
+**Increment 5** burns **bold, phrase-timed captions** onto each rendered clip: the
+`Subtitle` worker consumes `clip.rendered`, generates a styled ASS document
+(via the pure `SubtitleStyle` + `build_ass` domain module) from the movie's
+transcript segments, burns it onto the rendered clip via the same `VideoProcessor`
+port, and uploads the subtitled video to `renders/{clip_id}.sub.mp4`. This is
+the second chained fan-out-join stage — config-only in the pipeline, the
+reducer is untouched. Per-channel subtitle styles join the config layer later.
+For clips with no speech overlapping their window, the clean render is
+copy-through unchanged (no FFmpeg call). Terminal subtitle failures (DEAD
+posture) dead-letter that clip's subtitle task while leaving the workflow
+RUNNING and other clips' subtitles proceeding — the clean renders are
+preserved. See [Failure semantics: DEAD-subtitle](#failure-semantics-dead-subtitle-increment-5)
+below.
 
 ---
 
@@ -109,7 +125,7 @@ vpipe seed         # create the default tenant (idempotent; slug="default")
 ```
 
 Then, in **separate terminals** (each with `APP_PROFILE=local` exported), start
-the control-plane loops and the four slice workers — each runs forever until
+the control-plane loops and the six slice workers — each runs forever until
 you stop it:
 
 ```bash
@@ -120,6 +136,7 @@ vpipe run-worker transcription       # extracts audio + transcribes (VIDEO+STT),
 vpipe run-worker movie_analysis      # LLM clip discovery over the transcript, emits movie.analyzed
 vpipe run-worker clip_discovery      # discovers clips per candidate span, emits clip.discovered
 vpipe run-worker video_cutter        # renders clip spans as vertical 9:16 videos, emits clip.rendered
+vpipe run-worker subtitle            # burns phrase-timed captions onto rendered clips, emits clip.subtitled
 ```
 
 Finally, serve the API in another terminal:
@@ -195,6 +212,7 @@ vpipe run-worker transcription
 vpipe run-worker movie_analysis
 vpipe run-worker clip_discovery
 vpipe run-worker video_cutter
+vpipe run-worker subtitle
 uvicorn vpipe.interfaces.main:app
 ```
 
@@ -312,19 +330,34 @@ A **terminal render failure** (e.g., ffmpeg subprocess error, invalid
 the **DEAD-render** posture: the task is immediately dead-lettered on the first
 attempt (no retries), the affected **clip's task becomes `FAILED`** and is
 recorded in the task store, **but the workflow instance remains `RUNNING`** —
-other clips render normally and the workflow is not blocked. This is
+other clips render normally and the workflow is not blocked. Note one
+structural consequence: because the subtitle fan-out is gated on the render
+JOIN completing, a dead render means NO clip proceeds to subtitling (the
+sibling clips stay `RENDERED` with their clean renders intact). This is
 intentional: a single corrupted clip should not halt the entire video's
-processing. Workflow-level failure policy (how to handle N clips rendered,
+processing, and the partial-join progress policy belongs to the workflow-level
+failure handling below. Workflow-level failure policy (how to handle N clips rendered,
 M clips dead-lettered, and when to move from RUNNING to FAILED/COMPLETED) is a
 later increment's responsibility; for now, RUNNING means "at least one clip
 advanced" and tasks record all terminal failures for audit and replay.
+
+### Failure semantics: DEAD-subtitle (increment 5)
+
+A **terminal subtitle failure** (e.g., ffmpeg burn error, corrupted render
+stream) in the `Subtitle` worker triggers the **DEAD-subtitle** posture: the
+task is immediately dead-lettered on the first attempt (no retries), the
+affected **clip's task becomes `FAILED`** and is recorded in the task store,
+**but the workflow instance remains `RUNNING`** — other clips' subtitles proceed
+normally and the workflow is not blocked. The clean render (at `render_key`) is
+preserved alongside the failure; a later increment's failure policy will decide
+replay strategy. This mirrors the DEAD-render posture (increment 4).
 
 ---
 
 ## Tests
 
 ```bash
-# whole suite (310 passed, 8 skipped as of this increment — see below)
+# whole suite (333 passed, 9 skipped as of this increment — see below)
 .venv/bin/python -m pytest -q
 
 # by tier
@@ -350,9 +383,9 @@ OPENAI_API_KEY=sk-... VPIPE_OPENAI=1 .venv/bin/python -m pytest tests/integratio
 ```
 
 Running just `pytest -q` (no Docker, no `VPIPE_FFMPEG`/`VPIPE_OPENAI`) reports
-`310 passed, 8 skipped` — 4 skips are the Postgres/Redis/MinIO cases in
+`333 passed, 9 skipped` — 4 skips are the Postgres/Redis/MinIO cases in
 `tests/integration/test_docker_adapters.py` (`VPIPE_DOCKER=1` + compose stack
-up), and 4 are the ffmpeg/OpenAI-STT/OpenAI-LLM cases in
+up), and 5 are the ffmpeg/OpenAI-STT/OpenAI-LLM cases in
 `tests/integration/test_media_real.py` and `tests/integration/test_llm_real.py`
 above (`VPIPE_OPENAI=1` gates BOTH the STT and LLM real-adapter tests, off the
 same `OPENAI_API_KEY`). "Passes only locally" is treated as **not done**: the
@@ -561,6 +594,25 @@ OpenAI-LLM gated tests above — none run in the default `pytest -q`).
 
 Current state at the close of increment 4: **310 passed, 8 skipped** (4 are
 the docker-gated adapter tests, `VPIPE_DOCKER=1`; 4 are the ffmpeg/OpenAI-STT/
+OpenAI-LLM gated tests — none run in the default `pytest -q`).
+
+---
+
+## Definition of done — increment 5, subtitles (design spec §8)
+
+- [x] Pure `SubtitleStyle` + `build_ass` exhaustively tested; `burn_subtitles`
+      fake + FFmpeg with the gated burn test RUN and passing here.
+- [x] `SUBTITLED` + `mark_subtitled` + `ClipSubtitled(movie_id)` + columns +
+      migration 0004 + drift-guard.
+- [x] Validator generalized (one change, chained-reducer test proves zero logic
+      change needed); `Subtitle` worker idempotent/pure with copy-through; stage
+      wired config-only.
+- [x] E2E: both burn and copy-through paths proven, clean renders preserved,
+      crash-injection exactly-once, subtitle-DEAD isolation; README; ruff;
+      lint-imports 3 kept zero ignores.
+
+Current state at the close of increment 5: **333 passed, 9 skipped** (4 are
+the docker-gated adapter tests, `VPIPE_DOCKER=1`; 5 are the ffmpeg/OpenAI-STT/
 OpenAI-LLM gated tests — none run in the default `pytest -q`).
 
 ---

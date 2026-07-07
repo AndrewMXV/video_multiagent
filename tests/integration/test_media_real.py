@@ -60,6 +60,46 @@ async def test_ffmpeg_render_clip_produces_916_h264(tmp_path) -> None:
     assert video["codec_name"] == "h264"
 
 
+@ffmpeg_only
+async def test_ffmpeg_burn_subtitles_preserves_geometry(tmp_path) -> None:
+    from vpipe.contexts.clips.subtitles import SubtitleStyle, build_ass
+    from vpipe.core.ports.stt import TranscriptSegment
+    from vpipe.core.ports.video import RenderProfile
+    from vpipe.plugins.video_ffmpeg import FfmpegVideoProcessor
+    v = FfmpegVideoProcessor()
+    rendered = tmp_path / "r.mp4"
+    await v.render_clip(
+        _FIX / "sample.mp4", rendered, start=0.25, end=1.75, profile=RenderProfile()
+    )
+    # Special-char directory (space + apostrophe): the old lavfi-quoting code
+    # could not survive an embedded "'" in the path at all (dropped silently by
+    # ffmpeg's parser, no shell here to honor the '\'' reopen trick). The fix
+    # never puts the directory into the filter string, so this must pass.
+    subdir = tmp_path / "it's a dir"
+    subdir.mkdir()
+    ass = subdir / "c.ass"
+    ass.write_text(build_ass(
+        [TranscriptSegment(start=0.0, end=1.5, text="HELLO SHORTS")],
+        clip_start=0.0, clip_end=1.5, style=SubtitleStyle(),
+    ), encoding="utf-8")
+    out = tmp_path / "s.mp4"
+    await v.burn_subtitles(rendered, out, subtitles=ass)
+    assert out.stat().st_size > 0
+    info = await v.probe(out)
+    assert abs(info.duration - 1.5) < 0.35  # duration preserved
+    # geometry preserved (raw ffprobe, mirroring the inc-4 render test)
+    import asyncio as _a
+    import json as _json
+    proc = await _a.create_subprocess_exec(
+        "ffprobe", "-v", "quiet", "-print_format", "json", "-show_streams", str(out),
+        stdout=_a.subprocess.PIPE)
+    raw, _ = await proc.communicate()
+    streams = _json.loads(raw)["streams"]
+    video = next(s for s in streams if s["codec_type"] == "video")
+    assert (video["width"], video["height"]) == (1080, 1920)
+    assert video["codec_name"] == "h264"
+
+
 @openai_only
 async def test_openai_transcribes_sample(tmp_path) -> None:
     from vpipe.core.config import load_settings

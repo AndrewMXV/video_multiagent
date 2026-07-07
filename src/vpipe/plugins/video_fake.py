@@ -1,6 +1,7 @@
 """Deterministic offline VideoProcessor for local/CI (no ffmpeg)."""
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from typing import ClassVar
 
@@ -28,6 +29,12 @@ class FakeVideoProcessor(VideoProcessor):
         self, src: Path, dst: Path, *, start: float, end: float, profile: RenderProfile
     ) -> None:  # noqa: ARG002 - deterministic stub
         dst.write_bytes(f"FAKE-RENDER-{start:.3f}-{end:.3f}".encode())  # noqa: ASYNC240
+
+    async def burn_subtitles(self, src: Path, dst: Path, *, subtitles: Path) -> None:
+        ass_bytes = subtitles.read_bytes()  # noqa: ASYNC240
+        src_bytes = src.read_bytes()  # noqa: ASYNC240
+        digest = hashlib.sha1(ass_bytes).hexdigest()[:8].encode()
+        dst.write_bytes(b"FAKE-SUB-" + digest + b"-" + src_bytes[:16])  # noqa: ASYNC240
 
 
 class FakeVideoFactory(PluginFactory):

@@ -56,12 +56,15 @@ class PipelineConfig(BaseModel):
     @model_validator(mode="after")
     def _check_fan_out_from_join_adjacency(self) -> PipelineConfig:
         for i, stage in enumerate(self.stages):
-            if stage.fan_out_from_join and (
-                i == 0 or self.stages[i - 1].join_count_from is None
-            ):
+            prev = self.stages[i - 1] if i > 0 else None
+            collects = prev is not None and (
+                prev.join_count_from is not None or prev.fan_out_from_join
+            )
+            if stage.fan_out_from_join and not collects:
                 raise InvariantViolation(
                     f"stage {stage.name!r} has fan_out_from_join=True but is not "
-                    "immediately preceded by a stage with join_count_from"
+                    "immediately preceded by an id-collecting stage (join_count_from "
+                    "or fan_out_from_join)"
                 )
         return self
 

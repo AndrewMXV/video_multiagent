@@ -37,3 +37,15 @@ class ClipRendered(DomainEvent):
     movie_id: UUID
     bucket: str
     key: str
+
+
+@register
+class ClipSubtitled(DomainEvent):
+    """A clip had subtitles burned into its final storage location."""
+
+    event_type: ClassVar[str] = "clip.subtitled"
+
+    clip_id: UUID
+    movie_id: UUID
+    bucket: str
+    key: str

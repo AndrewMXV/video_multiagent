@@ -50,3 +50,7 @@ class VideoProcessor(ABC):
         self, src: Path, dst: Path, *, start: float, end: float, profile: RenderProfile
     ) -> None:
         """Cut ``[start, end]`` from ``src`` and render a vertical blur-pad clip to ``dst``."""
+
+    @abstractmethod
+    async def burn_subtitles(self, src: Path, dst: Path, *, subtitles: Path) -> None:
+        """Re-encode ``src`` with the ASS file at ``subtitles`` burned in, writing ``dst``."""

@@ -140,3 +140,35 @@ async def test_render_ref_roundtrips(session_factory) -> None:
     assert reloaded.status is ClipStatus.RENDERED
     assert reloaded.render_bucket == "renders"
     assert reloaded.render_key == f"{clip.id}.mp4"
+
+
+async def test_subtitle_ref_roundtrips(session_factory) -> None:
+    tenant = new_tenant_id()
+    ctx = TenantContext(tenant_id=tenant)
+    movie_id = new_movie_id()
+    clip = Clip.discover(tenant, movie_id, TimeRange(10.0, 25.0))
+
+    async with session_factory() as session:
+        await _insert_movie(session, tenant, movie_id)
+        repo = SqlAlchemyClipRepository(session, ctx)
+        await repo.add(clip)
+        await session.commit()
+
+    clip.mark_rendered(bucket="renders", key=f"{clip.id}.mp4")
+    clip.mark_subtitled(bucket="subtitled", key=f"{clip.id}.ass.mp4")
+
+    async with session_factory() as session:
+        repo = SqlAlchemyClipRepository(session, ctx)
+        await repo.update(clip)
+        await session.commit()
+
+    async with session_factory() as session:
+        repo = SqlAlchemyClipRepository(session, ctx)
+        reloaded = await repo.get(clip.id)
+
+    assert reloaded is not None
+    assert reloaded.status is ClipStatus.SUBTITLED
+    assert reloaded.render_bucket == "renders"
+    assert reloaded.render_key == f"{clip.id}.mp4"
+    assert reloaded.subtitled_bucket == "subtitled"
+    assert reloaded.subtitled_key == f"{clip.id}.ass.mp4"

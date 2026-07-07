@@ -13,7 +13,7 @@ from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
-from vpipe.contexts.clips.integration import ClipDiscovered, ClipRendered
+from vpipe.contexts.clips.integration import ClipDiscovered, ClipRendered, ClipSubtitled
 from vpipe.core.errors import InvalidStateTransition, InvariantViolation
 from vpipe.core.events import DomainEvent, EventMeta, make_meta
 from vpipe.core.ids import ClipId, MovieId, TenantId, new_clip_id
@@ -49,6 +49,7 @@ class ClipStatus(StrEnum):
     DISCOVERED = "discovered"
     SCORED = "scored"
     RENDERED = "rendered"
+    SUBTITLED = "subtitled"
     PUBLISHED = "published"
     FAILED = "failed"
 
@@ -71,6 +72,8 @@ class Clip(BaseModel):
     status: ClipStatus = ClipStatus.DISCOVERED
     render_bucket: str | None = None
     render_key: str | None = None
+    subtitled_bucket: str | None = None
+    subtitled_key: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -149,6 +152,22 @@ class Clip(BaseModel):
         self.updated_at = datetime.now(UTC)
         self._record(
             ClipRendered(clip_id=self.id, movie_id=self.movie_id, bucket=bucket, key=key)
+        )
+
+    def mark_subtitled(self, *, bucket: str, key: str) -> None:
+        """Transition RENDERED → SUBTITLED, recording ``clip.subtitled``."""
+        if not bucket or not key:
+            raise InvariantViolation("subtitled ref bucket/key must be non-empty")
+        if self.status is not ClipStatus.RENDERED:
+            raise InvalidStateTransition(
+                f"clip {self.id}: cannot subtitle from {self.status.value!r}"
+            )
+        self.status = ClipStatus.SUBTITLED
+        self.subtitled_bucket = bucket
+        self.subtitled_key = key
+        self.updated_at = datetime.now(UTC)
+        self._record(
+            ClipSubtitled(clip_id=self.id, movie_id=self.movie_id, bucket=bucket, key=key)
         )
 
     def pull_events(self) -> list[tuple[DomainEvent, EventMeta]]:

@@ -41,13 +41,25 @@ async def test_crash_between_commit_and_ack_is_idempotent(slice_env, monkeypatch
     assert clips[0].viral_score == 0.9 and clips[0].emotion == "joy"
     assert clips[1].viral_score == 0.7 and clips[1].emotion == "surprise"
 
-    # The clip_discovery redelivery dedup did not stall the render join: both
-    # clips rendered through, and the render fan-out produced EXACTLY two objects
-    # -- one per clip, never a duplicate render on any redelivery.
-    assert all(c.status is ClipStatus.RENDERED for c in clips)
-    render_keys = env.render_object_keys()
+    # The clip_discovery redelivery dedup did not stall the render join OR the
+    # subtitle fan-out it feeds: both clips flowed all the way to SUBTITLED.
+    assert all(c.status is ClipStatus.SUBTITLED for c in clips)
+
+    # render_object_keys() globs "*.mp4", so it returns BOTH the clean renders and
+    # their .sub.mp4 siblings; split them to assert exactly-once on each stage.
+    all_keys = env.render_object_keys()
+    render_keys = [k for k in all_keys if not k.endswith(".sub.mp4")]
+    sub_keys = [k for k in all_keys if k.endswith(".sub.mp4")]
+
+    # The render fan-out produced EXACTLY two render objects -- one per clip, never
+    # a duplicate render on any redelivery.
     assert render_keys == sorted(f"{c.id}.mp4" for c in clips)
     assert len(render_keys) == 2
+
+    # Exactly-once subtitling too: EXACTLY one .sub.mp4 per clip, never a duplicate
+    # burn on any redelivery of a subtitle task.
+    assert sub_keys == sorted(f"{c.id}.sub.mp4" for c in clips)
+    assert len(sub_keys) == 2
 
     # The redelivered clip_discovery task is acked on the dedup path -> all SUCCEEDED.
     statuses = await env.task_statuses()

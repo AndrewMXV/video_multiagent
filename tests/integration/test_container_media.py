@@ -42,6 +42,7 @@ def test_clip_pipeline_has_transcription_stage() -> None:
         "movie_analysis",
         "clip_discovery",
         "video_cutter",
+        "subtitle",
     ]
     # transcription advances on transcript.generated
     tr = next(s for s in cfg.stages if s.worker == "transcription")
@@ -55,3 +56,12 @@ def test_clip_pipeline_has_render_stage() -> None:
     assert render.on_event == "clip.rendered"
     assert render.fan_out_from_join is True
     assert render.entity_type == "clip"
+
+
+def test_clip_pipeline_has_subtitle_stage() -> None:
+    from vpipe.core.pipeline import load_pipeline
+    cfg = load_pipeline("config/pipelines/clip_pipeline.yaml")
+    subtitle = next(s for s in cfg.stages if s.worker == "subtitle")
+    assert subtitle.on_event == "clip.subtitled"
+    assert subtitle.fan_out_from_join is True
+    assert subtitle.entity_type == "clip"

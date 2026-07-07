@@ -39,6 +39,28 @@ async def test_fake_render_clip_writes_distinct_bytes(tmp_path: Path) -> None:
     assert a.read_bytes() != b.read_bytes()  # content varies by (start, end)
 
 
+@pytest.mark.asyncio
+async def test_fake_burn_subtitles_derives_from_src_and_ass(tmp_path: Path) -> None:
+    import hashlib
+    v = FakeVideoProcessor()
+    src = tmp_path / "in.mp4"
+    src.write_bytes(b"RENDERED-CLIP-BYTES-0123456789")
+    ass = tmp_path / "c.ass"
+    ass.write_text("[Script Info]\nDialogue: hi")
+    out = tmp_path / "out.mp4"
+    await v.burn_subtitles(src, out, subtitles=ass)
+    expected = (
+        b"FAKE-SUB-"
+        + hashlib.sha1(ass.read_bytes()).hexdigest()[:8].encode()
+        + b"-" + src.read_bytes()[:16]
+    )
+    assert out.read_bytes() == expected
+    # different ASS -> different bytes
+    ass.write_text("[Script Info]\nDialogue: other")
+    await v.burn_subtitles(src, out, subtitles=ass)
+    assert out.read_bytes() != expected
+
+
 def test_render_profile_defaults_are_shorts_baseline() -> None:
     p = RenderProfile()
     assert (p.width, p.height, p.video_codec, p.crf) == (1080, 1920, "libx264", 23)

@@ -125,6 +125,47 @@ def test_mark_rendered_rejects_empty_ref_without_transitioning() -> None:
     assert clip.status is ClipStatus.DISCOVERED and clip.render_key is None
 
 
+def _rendered_clip() -> Clip:
+    """Build a RENDERED clip for mark_subtitled tests."""
+    clip = _discovered_clip()
+    clip.pull_events()
+    clip.mark_rendered(bucket="media", key=f"renders/{clip.id}.mp4")
+    clip.pull_events()
+    return clip
+
+
+def test_mark_subtitled_transitions_and_records_event() -> None:
+    clip = _rendered_clip()             # RENDERED, events drained
+    clip.mark_subtitled(bucket="media", key=f"subtitled/{clip.id}.mp4")
+    assert clip.status is ClipStatus.SUBTITLED
+    assert (
+        clip.subtitled_bucket == "media"
+        and clip.subtitled_key == f"subtitled/{clip.id}.mp4"
+    )
+    ((ev, meta),) = clip.pull_events()
+    assert ev.event_type == "clip.subtitled"
+    assert ev.movie_id == clip.movie_id and ev.clip_id == clip.id and ev.key.endswith(".mp4")
+
+
+def test_mark_subtitled_requires_rendered() -> None:
+    discovered = _discovered_clip()
+    with pytest.raises(InvalidStateTransition):
+        discovered.mark_subtitled(bucket="media", key="subtitled/x.mp4")
+
+    clip = _rendered_clip()
+    clip.mark_subtitled(bucket="media", key="subtitled/x.mp4")
+    with pytest.raises(InvalidStateTransition):
+        clip.mark_subtitled(bucket="media", key="subtitled/x.mp4")   # already SUBTITLED
+
+
+def test_mark_subtitled_rejects_empty_ref_without_transitioning() -> None:
+    clip = _rendered_clip()
+    with pytest.raises(InvariantViolation):
+        clip.mark_subtitled(bucket="", key="subtitled/x.mp4")
+    assert clip.status is ClipStatus.RENDERED and clip.subtitled_key is None
+    assert clip.pull_events() == []
+
+
 def test_discovered_clips_share_one_correlation_id() -> None:
     # D3: make_meta threads one correlation across every clip discovered on the run.
     tenant = new_tenant_id()

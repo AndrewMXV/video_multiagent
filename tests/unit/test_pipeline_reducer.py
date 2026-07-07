@@ -366,3 +366,142 @@ def _config_where_render_follows_non_join_stage() -> dict:
 def test_fan_out_from_join_requires_preceding_join_stage() -> None:
     with pytest.raises(InvariantViolation):
         PipelineConfig.model_validate(_config_where_render_follows_non_join_stage())
+
+
+# --- chained fan_out_from_join (render -> subtitle) -------------------------
+
+
+def _chained_config() -> PipelineConfig:
+    """analyze -> discover(join_count_from) -> render(fan_out_from_join) ->
+    subtitle(fan_out_from_join). `subtitle`'s predecessor `render` is itself an
+    id-collecting stage (fan_out_from_join), not a `join_count_from` stage — this
+    is exactly the case the generalized adjacency validator must accept.
+    """
+    return PipelineConfig(
+        name="chained_pipeline",
+        trigger_event="movie.added",
+        stages=[
+            PipelineStage(
+                name="analyze", worker="movie_analysis", on_event="movie.analyzed"
+            ),
+            PipelineStage(
+                name="discover",
+                worker="clip_discovery",
+                on_event="clip.discovered",
+                join_count_from="candidate_spans",
+            ),
+            PipelineStage(
+                name="render",
+                worker="video_cutter",
+                on_event="clip.rendered",
+                fan_out_from_join=True,
+                entity_type="clip",
+            ),
+            PipelineStage(
+                name="subtitle",
+                worker="subtitle",
+                on_event="clip.subtitled",
+                fan_out_from_join=True,
+                entity_type="clip",
+            ),
+        ],
+    )
+
+
+def test_chained_fan_out_from_join_validates() -> None:
+    # Must NOT raise: render's predecessor (discover) has join_count_from; subtitle's
+    # predecessor (render) has fan_out_from_join. Both are id-collecting stages.
+    config = _chained_config()
+    assert [s.name for s in config.stages] == [
+        "analyze",
+        "discover",
+        "render",
+        "subtitle",
+    ]
+
+
+def test_fan_out_from_join_after_plain_stage_still_raises() -> None:
+    # A fan_out_from_join stage directly after a plain (non-collecting) linear
+    # stage must still raise, even with the generalized adjacency check.
+    with pytest.raises(InvariantViolation):
+        PipelineConfig.model_validate(_config_where_render_follows_non_join_stage())
+
+
+def test_full_chain_drive_analyze_discover_render_subtitle() -> None:
+    """Drives the full chained pipeline end to end through the UNCHANGED reducer:
+    trigger -> analyze -> discovery join (2 clip.discovered) -> render fan-out
+    (2 dispatches) -> 2 clip.rendered -> subtitle fan-out (2 dispatches) ->
+    2 clip.subtitled -> Complete. Proves `_finish_join` chaining needs zero
+    reducer-logic changes for a second fan_out_from_join hop.
+    """
+    config = _chained_config()
+    reduce = build_reducer(config)
+    state = _state()
+
+    # trigger -> analyze dispatch
+    cmds = reduce(state, "movie.added", {"movie_id": "abc"})
+    assert len(cmds) == 1
+    assert cmds[0].kind == "dispatch"
+    assert cmds[0].spec.worker == "movie_analysis"
+    assert state["current_stage_index"] == 0
+
+    # movie.analyzed -> advance into discover (join_count_from), seeding the join.
+    cmds = reduce(
+        state,
+        "movie.analyzed",
+        {"movie_id": "abc", "candidate_spans": [[10.0, 25.0], [60.0, 78.0]]},
+    )
+    assert len(cmds) == 1
+    assert cmds[0].kind == "dispatch"
+    assert cmds[0].spec.worker == "clip_discovery"
+    assert state["current_stage_index"] == 1
+    assert state["_join_expected"] == 2
+    assert state["_join_ids"] == []
+
+    # first clip.discovered: join stays put.
+    assert reduce(state, "clip.discovered", {"clip_id": "c1", "movie_id": "abc"}) == []
+    assert state["_join_ids"] == ["c1"]
+
+    # second (last) clip.discovered -> discovery join completes -> advances into
+    # render (fan_out_from_join): one dispatch per discovered clip id.
+    cmds = reduce(state, "clip.discovered", {"clip_id": "c2", "movie_id": "abc"})
+    assert [c.kind for c in cmds] == ["dispatch", "dispatch"]
+    assert sorted(c.spec.entity_id for c in cmds) == ["c1", "c2"]
+    assert all(
+        c.spec.worker == "video_cutter" and c.spec.entity_type == "clip"
+        for c in cmds
+    )
+    assert state["current_stage_index"] == 2
+    # render join reseeded from the SAME clip ids the discovery join produced.
+    assert state["_join_expected"] == 2
+    assert state["_join_ids"] == []
+
+    # first clip.rendered: join stays put.
+    assert reduce(state, "clip.rendered", {"clip_id": "c1"}) == []
+    assert state["_join_ids"] == ["c1"]
+
+    # second (last) clip.rendered -> render join completes -> advances into
+    # subtitle (fan_out_from_join): one dispatch per rendered clip id, worker
+    # "subtitle", entity_type "clip", entity ids == the same clip ids.
+    cmds = reduce(state, "clip.rendered", {"clip_id": "c2"})
+    assert [c.kind for c in cmds] == ["dispatch", "dispatch"]
+    assert sorted(c.spec.entity_id for c in cmds) == ["c1", "c2"]
+    assert all(
+        c.spec.worker == "subtitle" and c.spec.entity_type == "clip" for c in cmds
+    )
+    assert state["current_stage_index"] == 3
+    assert state["_join_expected"] == 2
+    assert state["_join_ids"] == []
+
+    # first clip.subtitled: join stays put.
+    assert reduce(state, "clip.subtitled", {"clip_id": "c1"}) == []
+    assert state["_join_ids"] == ["c1"]
+
+    # second (last) clip.subtitled -> subtitle join completes -> pipeline Complete
+    # with the final clip ids (same ids across every join boundary).
+    (done,) = reduce(state, "clip.subtitled", {"clip_id": "c2"})
+    assert done.kind == "complete"
+    assert sorted(done.result["clip_ids"]) == ["c1", "c2"]
+    assert state["current_stage_index"] == len(config.stages)
+    # terminal: further events are ignored
+    assert reduce(state, "clip.subtitled", {"clip_id": "x"}) == []

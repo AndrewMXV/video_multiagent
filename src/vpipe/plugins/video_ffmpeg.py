@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from pathlib import Path
 from typing import ClassVar
 
 from pydantic import BaseModel
 
-from vpipe.core.errors import RetryableError
+from vpipe.core.errors import InvariantViolation, RetryableError
 from vpipe.core.observability import get_logger
 from vpipe.core.ports.plugins import PluginFactory, ProviderKind
 from vpipe.core.ports.video import MediaInfo, RenderProfile, VideoProcessor
@@ -38,7 +39,12 @@ class _FfmpegVideoConfig(BaseModel):
     """The ffmpeg adapter needs no connection knobs; kept for registry symmetry."""
 
 
-async def _run_subprocess(argv: list[str], *, timeout_s: float) -> tuple[int, bytes, bytes]:
+_SAFE_BASENAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+async def _run_subprocess(
+    argv: list[str], *, timeout_s: float, cwd: str | None = None
+) -> tuple[int, bytes, bytes]:
     """Run ``argv`` (no shell) and collect (returncode, stdout, stderr).
 
     Raises:
@@ -50,6 +56,7 @@ async def _run_subprocess(argv: list[str], *, timeout_s: float) -> tuple[int, by
         *argv,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        cwd=cwd,
     )
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
@@ -141,6 +148,36 @@ class FfmpegVideoProcessor(VideoProcessor):
         if code != 0:
             raise RuntimeError(
                 f"ffmpeg exited {code} rendering clip from {src}: "
+                f"{stderr.decode(errors='replace')}"
+            )
+
+    async def burn_subtitles(self, src: Path, dst: Path, *, subtitles: Path) -> None:
+        # The ass= filter parses lavfi syntax, where quoting/escaping a path is
+        # unreliable outside a real shell (no shell is used here -- see module
+        # docstring). Side-step the parser entirely: run ffmpeg with cwd set to
+        # the subtitles file's directory and pass only its bare basename to the
+        # filter, so the directory (which may contain ANY characters) never
+        # enters the filter string. ``src``/``dst`` remain absolute argv items,
+        # which create_subprocess_exec passes verbatim -- no parser involved.
+        basename = subtitles.name
+        if not _SAFE_BASENAME_RE.match(basename):
+            raise InvariantViolation(
+                "ass filename must be a plain basename matching "
+                f"{_SAFE_BASENAME_RE.pattern!r} (got {basename!r}); "
+                "callers control the temp filename"
+            )
+        ass_arg = "ass=" + basename
+        argv = [
+            "ffmpeg", "-y", "-i", str(src), "-vf", ass_arg,
+            "-c:v", "libx264", "-crf", "23", "-preset", "veryfast",
+            "-c:a", "copy", "-movflags", "+faststart", str(dst),
+        ]
+        code, _stdout, stderr = await _run_subprocess(
+            argv, timeout_s=self._render_timeout_s, cwd=str(subtitles.parent)
+        )
+        if code != 0:
+            raise RuntimeError(
+                f"ffmpeg exited {code} burning subtitles into {src}: "
                 f"{stderr.decode(errors='replace')}"
             )
 
