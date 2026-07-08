@@ -42,6 +42,9 @@ whisper = [
 youtube = [
     "google-api-python-client>=2.100",
     "google-auth-oauthlib>=1.0",
+    # httplib2 SILENTLY ignores env http(s)_proxy without pysocks — on a
+    # proxied network uploads then fail with DNS errors (real-run lesson).
+    "pysocks>=1.7",
 ]
 
 [project.scripts]
