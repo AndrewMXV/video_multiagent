@@ -32,10 +32,11 @@ def test_selects_clamps_and_shifts_overlapping_segments() -> None:
     lines = [line for line in doc.splitlines() if line.startswith("Dialogue:")]
     assert len(lines) == 3
     # segment 1 clamped to window start, shifted by -1.0 -> 0:00:00.00 .. 0:00:01.00
+    # (styles alternate Shorts/ShortsAccent since presentation v2)
     assert lines[0].startswith("Dialogue: 0,0:00:00.00,0:00:01.00,Shorts,")
     assert "before and into" in lines[0]
     # segment 2: 2.0..4.0 -> 1.0..3.0
-    assert lines[1].startswith("Dialogue: 0,0:00:01.00,0:00:03.00,Shorts,")
+    assert lines[1].startswith("Dialogue: 0,0:00:01.00,0:00:03.00,ShortsAccent,")
     # segment 3 clamped to window end: 9.5..12.0 -> 8.5..11.0
     assert lines[2].startswith("Dialogue: 0,0:00:08.50,0:00:11.00,Shorts,")
 
@@ -46,8 +47,14 @@ def test_escapes_ass_special_text() -> None:
         clip_start=0.0, clip_end=5.0, style=SubtitleStyle(),
     )
     dialogue = next(line for line in doc.splitlines() if line.startswith("Dialogue:"))
-    assert "{" not in dialogue.split(",", 9)[-1].replace("\\{", "")  # braces escaped
-    assert "\\N" in dialogue                                          # newline -> \N
+    text = dialogue.split(",", 4)[4]
+    # the ONLY raw-brace region is our animation override block at the start;
+    # every brace coming from USER text must be escaped
+    assert text.startswith("{\\fad(")
+    user_text = text.split("}", 1)[1]
+    assert "{" not in user_text.replace("\\{", "")  # user braces escaped
+    assert "}" not in user_text.replace("\\}", "")
+    assert "\\N" in user_text                        # newline -> \N
 
 
 def test_header_carries_canvas_and_style() -> None:
@@ -80,3 +87,42 @@ def test_segment_ending_exactly_at_clip_start_is_excluded() -> None:
         clip_start=1.0, clip_end=5.0, style=SubtitleStyle()
     )
     assert result == ""
+
+
+def test_style_carries_accent_and_animation_baseline() -> None:
+    s = SubtitleStyle()
+    assert s.accent_colour == "&H0000FFFF"  # ASS BGR: yellow
+    assert (s.fade_in_ms, s.popin_ms, s.popin_start_scale) == (120, 120, 60)
+
+
+def test_header_carries_both_styles() -> None:
+    doc = build_ass(
+        [_seg(0.0, 1.0, "hi")], clip_start=0.0, clip_end=5.0, style=SubtitleStyle()
+    )
+    assert any(line.startswith("Style: Shorts,") for line in doc.splitlines())
+    accent = next(line for line in doc.splitlines() if line.startswith("Style: ShortsAccent,"))
+    assert "&H0000FFFF" in accent  # yellow accent primary colour
+
+
+def test_phrases_alternate_white_and_accent_styles() -> None:
+    doc = build_ass(
+        [_seg(0.0, 1.0, "one"), _seg(1.0, 2.0, "two"), _seg(2.0, 3.0, "three")],
+        clip_start=0.0, clip_end=5.0, style=SubtitleStyle(),
+    )
+    lines = [line for line in doc.splitlines() if line.startswith("Dialogue:")]
+    styles = [line.split(",", 4)[3] for line in lines]
+    assert styles == ["Shorts", "ShortsAccent", "Shorts"]
+
+
+def test_every_phrase_gets_popin_fade_animation() -> None:
+    doc = build_ass(
+        [_seg(0.0, 1.0, "one"), _seg(1.0, 2.0, "two")],
+        clip_start=0.0, clip_end=5.0, style=SubtitleStyle(),
+    )
+    for line in doc.splitlines():
+        if not line.startswith("Dialogue:"):
+            continue
+        text = line.split(",", 4)[4]
+        assert text.startswith(
+            "{\\fad(120,0)\\fscx60\\fscy60\\t(0,120,\\fscx100\\fscy100)}"
+        ), text

@@ -97,7 +97,9 @@ def test_prompt_renders_segments_and_rules() -> None:
         title="T", language="en", duration=30.0, segments=_SEGS, rules=_RULES,
     )
     assert msgs[0].role == "system" and "15" in msgs[0].content and "60" in msgs[0].content
-    assert "[0.0-10.0] alpha" in msgs[1].content and "[20.0-30.0] charlie" in msgs[1].content
+    # segments are fed as coalesced >=15s blocks (real timestamps, text joined)
+    assert "[0.0-20.0] alpha bravo" in msgs[1].content
+    assert "[20.0-30.0] charlie" in msgs[1].content
 
 
 def test_estimate_tokens_is_chars_over_four() -> None:
@@ -138,3 +140,57 @@ def test_validate_candidates_never_exceeds_duration_after_rounding() -> None:
     assert result, "span should survive validation"
     for span in result:
         assert span.end <= duration, f"span end {span.end} exceeds duration {duration}"
+
+
+def test_prompt_pins_min_duration_as_hard_rule() -> None:
+    """Real-run regression: without reasoning, models return 5-9s spans unless
+    the min duration is framed as a hard, self-verified rule with a mini-story
+    framing — every candidate then died at validate_candidates (never-pad)."""
+    from vpipe.core.ports.stt import TranscriptSegment
+
+    messages = build_discovery_prompt(
+        title="t", language="en", duration=600.0,
+        segments=[TranscriptSegment(start=0.0, end=2.0, text="x")], rules=ClipRules(),
+    )
+    system = messages[0].content
+    assert "HARD RULES" in system
+    assert "INVALID and will be discarded" in system
+    assert "MINI-STORY" in system
+    assert "ONE block or 2-3 CONSECUTIVE blocks" in system
+
+
+def test_coalesce_segments_blocks_meet_minimum() -> None:
+    """Real-run fix: raw 2-6s whisper segments made every model anchor spans to
+    single short lines; blocks >= min_clip_s make 'point at a line' valid."""
+    from vpipe.contexts.movies.analysis import coalesce_segments
+    from vpipe.core.ports.stt import TranscriptSegment
+
+    segs = [
+        TranscriptSegment(start=float(i * 4), end=float(i * 4 + 4), text=f"s{i}")
+        for i in range(10)  # 10 x 4s = 40s total
+    ]
+    blocks = coalesce_segments(segs, min_block_s=15.0)
+    # all blocks except possibly the last are >= 15s; boundaries are real
+    assert all(b.end - b.start >= 15.0 for b in blocks[:-1])
+    assert blocks[0].start == 0.0 and blocks[-1].end == 40.0
+    # text is concatenated in order, nothing lost
+    assert " ".join(b.text for b in blocks) == " ".join(s.text for s in segs)
+    # contiguous coverage: each block starts where the previous ended
+    for prev, nxt in zip(blocks, blocks[1:], strict=False):
+        assert nxt.start == prev.end
+
+
+def test_prompt_feeds_coalesced_blocks_not_raw_segments() -> None:
+    from vpipe.core.ports.stt import TranscriptSegment
+
+    segs = [
+        TranscriptSegment(start=float(i * 4), end=float(i * 4 + 4), text=f"s{i}")
+        for i in range(10)
+    ]
+    messages = build_discovery_prompt(
+        title="t", language="en", duration=40.0, segments=segs, rules=ClipRules(),
+    )
+    user = messages[1].content
+    # raw 4s lines must NOT appear; 16s blocks must
+    assert "[0.0-4.0]" not in user
+    assert "[0.0-16.0]" in user

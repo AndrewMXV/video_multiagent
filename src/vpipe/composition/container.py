@@ -165,6 +165,7 @@ def _llm_default(settings: Settings) -> tuple[str, BaseModel]:
             api_key=settings.llm.openai_api_key or "",
             model=settings.llm.openai_model,
             base_url=settings.llm.openai_base_url,
+            extra_body=settings.llm.openai_extra_body,
             temperature=settings.llm.temperature,
             max_output_tokens=settings.llm.max_output_tokens,
             timeout_s=settings.llm.timeout_s,

@@ -120,3 +120,19 @@ async def test_knob_overrides_pass_through() -> None:
 def test_factory_rejects_empty_api_key() -> None:
     with pytest.raises(InvariantViolation):
         OpenAiLlmFactory().create(OpenAiLlmConfig(api_key=""))
+
+
+async def test_extra_body_threads_to_parse_call() -> None:
+    """Provider-specific knobs (e.g. NVIDIA chat_template_kwargs thinking=false,
+    which disables reasoning-token burn) ride extra_body verbatim; None default
+    stays None so vanilla OpenAI calls are unchanged."""
+    extra = {"chat_template_kwargs": {"thinking": False}}
+    p = _provider(extra_body=extra)
+    p._client.chat.completions.parse = AsyncMock(return_value=_completion())  # type: ignore[method-assign]
+    await p.complete_structured(_MSGS, schema=_Out)
+    assert p._client.chat.completions.parse.call_args.kwargs["extra_body"] == extra
+
+    p2 = _provider()
+    p2._client.chat.completions.parse = AsyncMock(return_value=_completion())  # type: ignore[method-assign]
+    await p2.complete_structured(_MSGS, schema=_Out)
+    assert p2._client.chat.completions.parse.call_args.kwargs["extra_body"] is None

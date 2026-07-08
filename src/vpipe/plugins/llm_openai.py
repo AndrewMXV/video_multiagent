@@ -30,6 +30,11 @@ class OpenAiLlmConfig(BaseModel):
     max_output_tokens: int = 1500
     timeout_s: float = 120.0
     sdk_max_retries: int = 2  # worst in-flight ~= 3 x 120s + backoff ~= 7min < handle_timeout 15min
+    # Provider-specific request extensions sent verbatim (e.g. NVIDIA NIM
+    # {"chat_template_kwargs": {"thinking": false}} to disable reasoning-token
+    # burn on *-reasoning models: found necessary on the first real runs, where
+    # nondeterministic reasoning length blew ANY max_output_tokens budget).
+    extra_body: dict[str, object] | None = None
 
 
 class OpenAiLlmProvider(LlmProvider):
@@ -61,6 +66,7 @@ class OpenAiLlmProvider(LlmProvider):
                     if max_output_tokens is not None
                     else self._config.max_output_tokens
                 ),
+                extra_body=self._config.extra_body,
             )
         except _RETRYABLE_EXCEPTIONS as exc:
             raise RetryableError(f"openai llm transiently failed: {exc}") from exc

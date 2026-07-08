@@ -14,16 +14,27 @@ from vpipe.core.ports.stt import TranscriptSegment
 
 @dataclass(frozen=True, slots=True)
 class SubtitleStyle:
-    """Fixed Shorts caption baseline. Becomes per-channel config in a later increment."""
+    """Fixed Shorts caption baseline. Becomes per-channel config in a later increment.
+
+    Presentation v2: phrases alternate between the white primary style and the
+    ``accent_colour`` style (classic Shorts look), and every phrase pops in
+    (scale ``popin_start_scale``% -> 100% over ``popin_ms``) while fading in
+    over ``fade_in_ms`` — both via standard ASS override tags libass burns
+    reliably.
+    """
 
     font: str = "DejaVu Sans"
     font_size: int = 64
     primary_colour: str = "&H00FFFFFF"
+    accent_colour: str = "&H0000FFFF"  # ASS BGR: yellow — every 2nd phrase
     outline_colour: str = "&H00000000"
     outline: float = 4.0
     bold: bool = True
     alignment: int = 2
     margin_v: int = 260
+    fade_in_ms: int = 120
+    popin_ms: int = 120
+    popin_start_scale: int = 60  # percent of full size at phrase start
 
 
 def _ass_time(seconds: float) -> str:
@@ -75,15 +86,26 @@ def build_ass(
         "Bold, Outline, Alignment, MarginV\n"
         f"Style: Shorts,{style.font},{style.font_size},{style.primary_colour},"
         f"{style.outline_colour},{bold},{style.outline},{style.alignment},{style.margin_v}\n"
+        f"Style: ShortsAccent,{style.font},{style.font_size},{style.accent_colour},"
+        f"{style.outline_colour},{bold},{style.outline},{style.alignment},{style.margin_v}\n"
         "\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Text\n"
     )
+    # Pop-in + fade-in override block, prefixed to every phrase. Built from the
+    # style AFTER text escaping so the tag braces stay raw (libass parses them).
+    animation = (
+        f"{{\\fad({style.fade_in_ms},0)"
+        f"\\fscx{style.popin_start_scale}\\fscy{style.popin_start_scale}"
+        f"\\t(0,{style.popin_ms},\\fscx100\\fscy100)}}"
+    )
     events = []
-    for seg in selected:
+    for index, seg in enumerate(selected):
         start = max(seg.start, clip_start) - clip_start
         end = min(seg.end, clip_end) - clip_start
+        name = "Shorts" if index % 2 == 0 else "ShortsAccent"
         events.append(
-            f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Shorts,{_escape(seg.text)}"
+            f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},{name},"
+            f"{animation}{_escape(seg.text)}"
         )
     return header + "\n".join(events) + "\n"

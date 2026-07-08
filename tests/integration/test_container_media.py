@@ -112,3 +112,18 @@ def test_stt_default_builds_whisper_local_config() -> None:
     assert name == "whisper_local"
     assert isinstance(cfg, WhisperLocalSttConfig)
     assert (cfg.model_size, cfg.device, cfg.compute_type) == ("small", "cpu", "int8")
+
+
+def test_llm_default_threads_extra_body_from_settings() -> None:
+    """openai_extra_body (e.g. NVIDIA thinking=false) must reach OpenAiLlmConfig."""
+    from vpipe.composition.container import _llm_default
+    from vpipe.core.config import load_settings
+
+    settings = load_settings("local")
+    settings.llm.provider = "openai"
+    settings.llm.openai_api_key = "test-key"
+    settings.llm.openai_extra_body = {"chat_template_kwargs": {"thinking": False}}
+
+    _name, cfg = _llm_default(settings)
+
+    assert cfg.extra_body == {"chat_template_kwargs": {"thinking": False}}

@@ -89,7 +89,7 @@ def test_brand_profile_defaults() -> None:
     from vpipe.core.ports.video import BrandProfile
     p = BrandProfile()
     assert (p.logo_key, p.logo_width_px, p.margin_px, p.opacity) == (
-        "assets/logo.png", 130, 48, 0.7,
+        "assets/logo.png", 200, 48, 0.7,
     )
     with pytest.raises((AttributeError, TypeError)):
         p.opacity = 0.1  # type: ignore[misc]

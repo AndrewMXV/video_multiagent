@@ -46,18 +46,60 @@ class ClipRules(BaseModel):
     max_clips: int = 8
 
 
+def coalesce_segments(
+    segments: Sequence[TranscriptSegment], *, min_block_s: float
+) -> list[TranscriptSegment]:
+    """Merge consecutive STT segments into blocks of at least ``min_block_s``.
+
+    Real-run finding: models (reasoning or not) anchor candidate spans to
+    INDIVIDUAL transcript lines — and raw whisper segments are 2-6s, so every
+    candidate died at the ``min_clip_s`` rule. Feeding the prompt blocks that
+    are already >= the minimum makes "point at a line" produce a VALID span,
+    deterministically, for every model tested. Block boundaries stay real
+    timestamps (starts/ends of actual segments); the trailing remainder may be
+    shorter than ``min_block_s``.
+    """
+    blocks: list[TranscriptSegment] = []
+    cur_start: float | None = None
+    cur_end = 0.0
+    cur_text: list[str] = []
+    for s in segments:
+        if cur_start is None:
+            cur_start, cur_end, cur_text = s.start, s.end, [s.text]
+        else:
+            cur_end = s.end
+            cur_text.append(s.text)
+        if cur_end - cur_start >= min_block_s:
+            blocks.append(
+                TranscriptSegment(start=cur_start, end=cur_end, text=" ".join(cur_text))
+            )
+            cur_start = None
+    if cur_start is not None:
+        blocks.append(
+            TranscriptSegment(start=cur_start, end=cur_end, text=" ".join(cur_text))
+        )
+    return blocks
+
+
 def build_discovery_prompt(
     *, title: str, language: str, duration: float,
     segments: Sequence[TranscriptSegment], rules: ClipRules,
 ) -> list[LlmMessage]:
     system = (
         "You select the most viral short-form clip candidates from a movie transcript.\n"
-        f"Rules: each span must be {rules.min_clip_s:.0f}-{rules.max_clip_s:.0f} seconds long; "
+        f"HARD RULES: each span MUST be {rules.min_clip_s:.0f}-{rules.max_clip_s:.0f} "
+        "seconds long — a span shorter than "
+        f"{rules.min_clip_s:.0f}s is INVALID and will be discarded; "
         f"return at most {rules.max_clips} candidates; spans must not overlap; "
         f"spans must lie within [0, {duration:.1f}] seconds; viral_score is in [0, 1]; "
-        "reason is one short line. Prefer self-contained, high-emotion moments with a strong hook."
+        "reason is one short line.\n"
+        f"The transcript below is grouped into blocks of ~{rules.min_clip_s:.0f}-"
+        f"{rules.min_clip_s + 10:.0f}s. A candidate span is ONE block or 2-3 "
+        "CONSECUTIVE blocks that tell a self-contained MINI-STORY with a strong "
+        "hook and a payoff — use the block boundaries for start/end."
     )
-    lines = "\n".join(f"[{s.start:.1f}-{s.end:.1f}] {s.text}" for s in segments)
+    blocks = coalesce_segments(segments, min_block_s=rules.min_clip_s)
+    lines = "\n".join(f"[{s.start:.1f}-{s.end:.1f}] {s.text}" for s in blocks)
     user = (
         f"Title: {title}\nLanguage: {language}\nDuration: {duration:.1f}s\n\n"
         f"Transcript:\n{lines}"

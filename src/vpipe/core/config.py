@@ -101,6 +101,9 @@ class LlmSettings(BaseModel):
     # Any OpenAI-COMPATIBLE endpoint (NVIDIA NIM, vLLM, Ollama, ...): the same
     # adapter pointed elsewhere purely by config — the alt-provider/self-host seam.
     openai_base_url: str | None = None
+    # Provider-specific request extensions, sent verbatim. From env, pass JSON:
+    # VPIPE_LLM__OPENAI_EXTRA_BODY='{"chat_template_kwargs": {"thinking": false}}'
+    openai_extra_body: dict[str, object] | None = None
     temperature: float = 0.0
     max_output_tokens: int = 1500
     max_input_tokens: int = 100_000

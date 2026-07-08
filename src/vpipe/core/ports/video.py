@@ -39,7 +39,7 @@ class BrandProfile:
     """Fixed logo-watermark baseline; becomes per-channel config in a later increment."""
 
     logo_key: str = "assets/logo.png"
-    logo_width_px: int = 130
+    logo_width_px: int = 200  # ~18.5% of the 1080-wide frame (presentation v2)
     margin_px: int = 48
     opacity: float = 0.7
 
