@@ -46,3 +46,6 @@ uv.lock
 /*.mp4
 /*.jpg
 /*.png
+# Google OAuth client secrets + tokens (real-run publishing credentials)
+client_secret*.json
+.secrets/
