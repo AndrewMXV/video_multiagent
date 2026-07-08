@@ -16,6 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from vpipe.contexts.clips.infrastructure import SqlAlchemyClipRepository
+from vpipe.contexts.compliance.infrastructure import ComplianceRepo
 from vpipe.contexts.movies.infrastructure import (
     SqlAlchemyMovieRepository,
     SqlAlchemyTranscriptRepository,
@@ -88,6 +89,7 @@ class SqlAlchemyUnitOfWork:
         self.movies: SqlAlchemyMovieRepository | None = None
         self.clips: SqlAlchemyClipRepository | None = None
         self.transcripts: SqlAlchemyTranscriptRepository | None = None
+        self.compliance: ComplianceRepo | None = None
         self._processed_tasks: SqlAlchemyProcessedTaskRepository | None = None
 
     async def __aenter__(self) -> SqlAlchemyUnitOfWork:
@@ -95,6 +97,7 @@ class SqlAlchemyUnitOfWork:
         self.movies = SqlAlchemyMovieRepository(self._session, self.tenant)
         self.clips = SqlAlchemyClipRepository(self._session, self.tenant)
         self.transcripts = SqlAlchemyTranscriptRepository(self._session, self.tenant)
+        self.compliance = ComplianceRepo(self._session, self.tenant.tenant_id)
         self._processed_tasks = None
         self._events = []
         return self
@@ -110,6 +113,7 @@ class SqlAlchemyUnitOfWork:
             self.movies = None
             self.clips = None
             self.transcripts = None
+            self.compliance = None
             self._processed_tasks = None
 
     @property

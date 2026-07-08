@@ -21,6 +21,14 @@ TModel = TypeVar("TModel", bound=BaseModel)
 # segments [0,2)+[2,4) so its derived excerpt is the full fake transcript;
 # span 2 [30,48) overlaps nothing so its excerpt is "" (e2e asserts that).
 _DEFAULT_CANNED: dict[str, dict] = {
+    "ModerationVerdict": {
+        "violations_hate": "none",
+        "violations_adult": "none",
+        "violations_violence_or_death": "none",
+        "violations_clickbait_lie": "none",
+        "violations_scam_or_dangerous": "none",
+        "approved": True,
+    },
     "ClipMeta": {
         "title": "Fake Viral Title: You Won't Believe It",
         "description": "A deterministic fake description of the clip. Subscribe!",

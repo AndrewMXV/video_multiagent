@@ -20,6 +20,7 @@ from vpipe.core.errors import InvariantViolation, RetryableError
 from vpipe.core.observability import get_logger
 from vpipe.core.ports.plugins import PluginFactory, ProviderKind
 from vpipe.core.ports.video import (
+    AudioStats,
     BrandProfile,
     MediaInfo,
     RenderProfile,
@@ -113,9 +114,10 @@ class FfmpegVideoProcessor(VideoProcessor):
         fmt = data.get("format", {}) or {}
         streams = data.get("streams", []) or []
         has_audio = any(s.get("codec_type") == "audio" for s in streams)
-        video_codec = next(
-            (s.get("codec_name") for s in streams if s.get("codec_type") == "video"), None
+        video_stream = next(
+            (s for s in streams if s.get("codec_type") == "video"), None
         )
+        video_codec = video_stream.get("codec_name") if video_stream else None
         audio_codec = next(
             (s.get("codec_name") for s in streams if s.get("codec_type") == "audio"), None
         )
@@ -127,6 +129,8 @@ class FfmpegVideoProcessor(VideoProcessor):
             container=fmt.get("format_name"),
             video_codec=video_codec,
             audio_codec=audio_codec,
+            width=video_stream.get("width") if video_stream else None,
+            height=video_stream.get("height") if video_stream else None,
         )
 
     async def extract_audio(self, src: Path, dst: Path, *, fmt: str = "mp3") -> None:
@@ -191,6 +195,24 @@ class FfmpegVideoProcessor(VideoProcessor):
                 f"ffmpeg exited {code} burning subtitles into {src}: "
                 f"{stderr.decode(errors='replace')}"
             )
+
+    async def measure_audio(self, src: Path) -> AudioStats:
+        argv = ["ffmpeg", "-i", str(src), "-af", "volumedetect", "-f", "null", "-"]
+        code, _stdout, stderr = await _run_subprocess(argv, timeout_s=self._probe_timeout_s)
+        if code != 0:
+            raise RuntimeError(
+                f"ffmpeg exited {code} measuring audio of {src}: "
+                f"{stderr.decode(errors='replace')}"
+            )
+        text = stderr.decode(errors="replace")
+        mean = re.search(r"mean_volume:\s*(-?[\d.]+)\s*dB", text)
+        peak = re.search(r"max_volume:\s*(-?[\d.]+)\s*dB", text)
+        if not mean or not peak:
+            # A parse failure is terminal and VISIBLE — never a silent pass.
+            raise RuntimeError(f"volumedetect output not recognized for {src}")
+        return AudioStats(
+            mean_volume_db=float(mean.group(1)), max_volume_db=float(peak.group(1))
+        )
 
     async def make_thumbnail(
         self, src: Path, dst: Path, *, title_text: Path, style: ThumbStyle

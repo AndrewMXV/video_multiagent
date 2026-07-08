@@ -47,6 +47,7 @@ class ClipORM(Base, TenantMixin, TimestampMixin):
     hashtags: Mapped[list] = mapped_column(PortableJSON, default=list, nullable=False)
     thumb_bucket: Mapped[str | None] = mapped_column(String, nullable=True)
     thumb_key: Mapped[str | None] = mapped_column(String, nullable=True)
+    qa_reasons: Mapped[list] = mapped_column(PortableJSON, default=list, nullable=False)
 
 
 def _to_orm(clip: Clip) -> ClipORM:
@@ -74,6 +75,7 @@ def _to_orm(clip: Clip) -> ClipORM:
         hashtags=list(clip.hashtags),
         thumb_bucket=clip.thumb_bucket,
         thumb_key=clip.thumb_key,
+        qa_reasons=list(clip.qa_reasons),
         created_at=clip.created_at,
         updated_at=clip.updated_at,
     )
@@ -104,6 +106,7 @@ def _to_domain(orm: ClipORM) -> Clip:
         hashtags=list(orm.hashtags or []),
         thumb_bucket=orm.thumb_bucket,
         thumb_key=orm.thumb_key,
+        qa_reasons=list(orm.qa_reasons or []),
         created_at=orm.created_at,
         updated_at=orm.updated_at,
     )
@@ -167,6 +170,7 @@ class SqlAlchemyClipRepository:
         orm.hashtags = list(entity.hashtags)
         orm.thumb_bucket = entity.thumb_bucket
         orm.thumb_key = entity.thumb_key
+        orm.qa_reasons = list(entity.qa_reasons)
         orm.updated_at = entity.updated_at
         await self._session.flush()
         return entity

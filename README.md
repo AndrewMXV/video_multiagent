@@ -10,10 +10,10 @@ control plane, a multi-tenant schema, and a config-driven `PipelineConfig` —
 plus **one thin vertical slice** wired end-to-end through it:
 
 ```
-MovieAdded → LibraryScanner → Transcription → MovieAnalysis (LLM) → ClipDiscovery → clip.discovered ×N → VideoCutter ×N → clip.rendered ×N → Subtitle ×N → clip.subtitled ×N → Branding ×N → clip.branded ×N → Metadata ×N → clip.ready
+MovieAdded → LibraryScanner → Transcription → MovieAnalysis (LLM) → ClipDiscovery → clip.discovered ×N → VideoCutter ×N → clip.rendered ×N → Subtitle ×N → clip.subtitled ×N → Branding ×N → clip.branded ×N → Metadata ×N → clip.ready ×N → QA ×N → clip.checked
 ```
 
-Only 8 of the eventual ~18 workers exist — every external capability sits
+Only 9 of the eventual ~18 workers exist — every external capability sits
 behind a port (`core/ports/`), so the remaining workers and providers drop in
 against stable seams without touching this code. The same builder
 (`build_container`) wires the FastAPI app, every CLI process, and the tests —
@@ -118,6 +118,21 @@ FOURTH chained fan-out-join stage — pure YAML, the reducer is untouched.
 Terminal metadata failures follow the per-branch DEAD posture (sibling clips
 proceed; the LLM call is paid exactly once per attempt).
 
+**Increment 8** adds the **publish gate**: the `Qa` worker measures the FINAL
+bundle deterministically (geometry/codecs via probe, duration floor, loudness
+via `measure_audio`/volumedetect — a silent clip is a reject, file/thumb
+emptiness floors, metadata completeness) and — only when every technical check
+passes — asks the LLM to **moderate the metadata text** (reasons-first category
+schema: the model must fill per-category violation fields BEFORE the verdict;
+empirically required — a bare approved-flag schema rubber-stamped everything).
+The verdict is a first-class OUTCOME: `APPROVED` (publishing consumes these) or
+`REJECTED` with reasons on the clip AND a compliance event
+(`qa.approved`/`qa.rejected` with the full check list) in the audit trail — the
+foundation's `compliance_events` stub is now ALIVE. One `clip.checked` event
+fires either way, so the QA join never starves: the workflow COMPLETES with the
+honest funnel (N discovered → M approved). FIFTH chained fan-out-join stage —
+pure YAML, the reducer untouched.
+
 ---
 
 ## Requirements
@@ -176,6 +191,7 @@ vpipe run-worker video_cutter        # renders clip spans as vertical 9:16 video
 vpipe run-worker subtitle            # burns phrase-timed captions onto rendered clips, emits clip.subtitled
 vpipe run-worker branding            # overlays tenant logo watermark, emits clip.branded
 vpipe run-worker metadata            # SEO metadata (LLM) + cover thumbnail, emits clip.ready
+vpipe run-worker qa                  # publish gate: tech checks + moderation, emits clip.checked
 ```
 
 Finally, serve the API in another terminal:
@@ -254,6 +270,7 @@ vpipe run-worker video_cutter
 vpipe run-worker subtitle
 vpipe run-worker branding
 vpipe run-worker metadata
+vpipe run-worker qa
 uvicorn vpipe.interfaces.main:app
 ```
 
@@ -497,7 +514,7 @@ clips' branding tasks.
 ## Tests
 
 ```bash
-# whole suite (397 passed, 12 skipped as of this increment — see below)
+# whole suite (422 passed, 13 skipped as of this increment — see below)
 .venv/bin/python -m pytest -q
 
 # by tier
@@ -523,7 +540,7 @@ OPENAI_API_KEY=sk-... VPIPE_OPENAI=1 .venv/bin/python -m pytest tests/integratio
 ```
 
 Running just `pytest -q` (no Docker, no `VPIPE_FFMPEG`/`VPIPE_OPENAI`) reports
-`397 passed, 12 skipped` — 4 skips are the Postgres/Redis/MinIO cases in
+`422 passed, 13 skipped` — 4 skips are the Postgres/Redis/MinIO cases in
 `tests/integration/test_docker_adapters.py` (`VPIPE_DOCKER=1` + compose stack
 up), and 6 are the ffmpeg/OpenAI-STT/OpenAI-LLM cases in
 `tests/integration/test_media_real.py` and `tests/integration/test_llm_real.py`

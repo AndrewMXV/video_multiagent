@@ -33,8 +33,8 @@ async def test_branding_copy_through_when_no_logo(slice_env):
     clips = sorted(await env.list_clips(movie_id), key=lambda c: c.start_time)
     prefix = env.render_prefix(await env.get_movie(movie_id))
     assert len(clips) == 2
-    # Both clips passed branding via copy-through and continued to READY.
-    assert all(c.status is ClipStatus.READY for c in clips)
+    # Both clips passed branding via copy-through and continued to APPROVED.
+    assert all(c.status is ClipStatus.APPROVED for c in clips)
 
     # Each .branded.mp4 is byte-for-byte the clip's .sub.mp4 -- the worker republished
     # the subtitled bytes unchanged, never invoking the VIDEO port. (This holds for both

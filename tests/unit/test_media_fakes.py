@@ -134,3 +134,18 @@ async def test_fake_make_thumbnail_derives_from_title_and_src(tmp_path: Path) ->
     title.write_text("OTHER", encoding="utf-8")
     await v.make_thumbnail(src, out, title_text=title, style=ThumbStyle())
     assert out.read_bytes() != expected
+
+
+async def test_fake_probe_reports_shorts_geometry(tmp_path: Path) -> None:
+    v = FakeVideoProcessor()
+    info = await v.probe(tmp_path / "any.mp4")
+    assert (info.width, info.height) == (1080, 1920)
+
+
+async def test_fake_measure_audio_is_voiced(tmp_path: Path) -> None:
+    from vpipe.core.ports.video import AudioStats
+
+    v = FakeVideoProcessor()
+    stats = await v.measure_audio(tmp_path / "any.mp4")
+    assert isinstance(stats, AudioStats)
+    assert stats.mean_volume_db == -18.0 and stats.max_volume_db == -5.0

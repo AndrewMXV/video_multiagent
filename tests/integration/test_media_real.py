@@ -191,3 +191,21 @@ async def test_ffmpeg_make_thumbnail_multiline_unicode(tmp_path) -> None:
     stream = _json.loads(raw)["streams"][0]
     assert (stream["width"], stream["height"]) == (1080, 1920)
     assert stream["codec_name"] == "mjpeg"
+
+
+@ffmpeg_only
+async def test_ffmpeg_measure_audio_and_probe_geometry(tmp_path) -> None:
+    from vpipe.core.ports.video import RenderProfile
+    from vpipe.plugins.video_ffmpeg import FfmpegVideoProcessor
+
+    v = FfmpegVideoProcessor()
+    rendered = tmp_path / "r.mp4"
+    await v.render_clip(
+        _FIX / "sample.mp4", rendered, start=0.25, end=1.75, profile=RenderProfile()
+    )
+    info = await v.probe(rendered)
+    assert (info.width, info.height) == (1080, 1920)
+    stats = await v.measure_audio(rendered)
+    # the sample's ding is quiet but present: plausible negative dB, max >= mean
+    assert -90.0 < stats.mean_volume_db < 0.0
+    assert stats.max_volume_db >= stats.mean_volume_db

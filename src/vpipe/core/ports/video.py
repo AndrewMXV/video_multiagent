@@ -19,6 +19,16 @@ class MediaInfo:
     container: str | None = None
     video_codec: str | None = None
     audio_codec: str | None = None
+    width: int | None = None
+    height: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AudioStats:
+    """Loudness measurement of a media file's audio track (volumedetect)."""
+
+    mean_volume_db: float
+    max_volume_db: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +93,10 @@ class VideoProcessor(ABC):
     @abstractmethod
     async def burn_subtitles(self, src: Path, dst: Path, *, subtitles: Path) -> None:
         """Re-encode ``src`` with the ASS file at ``subtitles`` burned in, writing ``dst``."""
+
+    @abstractmethod
+    async def measure_audio(self, src: Path) -> AudioStats:
+        """Measure the audio track's mean/max loudness in dB (QA silence check)."""
 
     @abstractmethod
     async def make_thumbnail(

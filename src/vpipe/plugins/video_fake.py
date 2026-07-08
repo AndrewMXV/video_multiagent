@@ -9,6 +9,7 @@ from pydantic import BaseModel
 
 from vpipe.core.ports.plugins import PluginFactory, ProviderKind
 from vpipe.core.ports.video import (
+    AudioStats,
     BrandProfile,
     MediaInfo,
     RenderProfile,
@@ -26,7 +27,10 @@ class _FakeVideoConfig(BaseModel):
 
 class FakeVideoProcessor(VideoProcessor):
     async def probe(self, path: Path) -> MediaInfo:  # noqa: ARG002 - deterministic stub
-        return MediaInfo(duration=_STUB_DURATION, has_audio=True, container="mp4")
+        return MediaInfo(
+            duration=_STUB_DURATION, has_audio=True, container="mp4",
+            video_codec="h264", audio_codec="aac", width=1080, height=1920,
+        )
 
     async def extract_audio(self, src: Path, dst: Path, *, fmt: str = "mp3") -> None:  # noqa: ARG002
         dst.write_bytes(_FAKE_AUDIO)  # noqa: ASYNC240
@@ -50,6 +54,10 @@ class FakeVideoProcessor(VideoProcessor):
         digest = hashlib.sha1(logo_bytes).hexdigest()[:8].encode()
         dst.write_bytes(b"FAKE-BRAND-" + digest + b"-" + src_bytes[:16])  # noqa: ASYNC240
 
+
+    async def measure_audio(self, src: Path) -> AudioStats:  # noqa: ARG002 - stub
+        # Coherent with a real voiced clip so the QA silence check passes honestly.
+        return AudioStats(mean_volume_db=-18.0, max_volume_db=-5.0)
 
     async def make_thumbnail(
         self, src: Path, dst: Path, *, title_text: Path, style: ThumbStyle

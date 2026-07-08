@@ -45,6 +45,7 @@ def test_clip_pipeline_has_transcription_stage() -> None:
         "subtitle",
         "branding",
         "metadata",
+        "qa",
     ]
     # transcription advances on transcript.generated
     tr = next(s for s in cfg.stages if s.worker == "transcription")

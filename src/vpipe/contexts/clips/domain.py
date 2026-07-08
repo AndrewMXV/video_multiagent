@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 from vpipe.contexts.clips.integration import (
     ClipBranded,
+    ClipChecked,
     ClipDiscovered,
     ClipReady,
     ClipRendered,
@@ -58,6 +59,8 @@ class ClipStatus(StrEnum):
     SUBTITLED = "subtitled"
     BRANDED = "branded"
     READY = "ready"
+    APPROVED = "approved"
+    REJECTED = "rejected"
     PUBLISHED = "published"
     FAILED = "failed"
 
@@ -89,6 +92,7 @@ class Clip(BaseModel):
     hashtags: list[str] = Field(default_factory=list)
     thumb_bucket: str | None = None
     thumb_key: str | None = None
+    qa_reasons: list[str] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
 
@@ -231,6 +235,30 @@ class Clip(BaseModel):
                 clip_id=self.id, movie_id=self.movie_id, bucket=thumb_bucket, key=thumb_key
             )
         )
+
+    def mark_approved(self) -> None:
+        """Transition READY → APPROVED (QA verdict), recording ``clip.checked``."""
+        if self.status is not ClipStatus.READY:
+            raise InvalidStateTransition(
+                f"clip {self.id}: cannot approve from {self.status.value!r}"
+            )
+        self.status = ClipStatus.APPROVED
+        self.qa_reasons = []
+        self.updated_at = datetime.now(UTC)
+        self._record(ClipChecked(clip_id=self.id, movie_id=self.movie_id, approved=True))
+
+    def mark_rejected(self, *, reasons: list[str]) -> None:
+        """Transition READY → REJECTED (QA verdict + reasons), recording ``clip.checked``."""
+        if not reasons:
+            raise InvariantViolation("a QA rejection requires at least one reason")
+        if self.status is not ClipStatus.READY:
+            raise InvalidStateTransition(
+                f"clip {self.id}: cannot reject from {self.status.value!r}"
+            )
+        self.status = ClipStatus.REJECTED
+        self.qa_reasons = list(reasons)
+        self.updated_at = datetime.now(UTC)
+        self._record(ClipChecked(clip_id=self.id, movie_id=self.movie_id, approved=False))
 
     def pull_events(self) -> list[tuple[DomainEvent, EventMeta]]:
         """Return and clear the buffered domain events (drained exactly once)."""

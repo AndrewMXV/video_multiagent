@@ -43,8 +43,8 @@ async def test_crash_between_commit_and_ack_is_idempotent(slice_env, monkeypatch
 
     # The clip_discovery redelivery dedup did not stall the render join, the subtitle
     # fan-out it feeds, OR the branding fan-out beyond that: both clips flowed all the
-    # way to READY (render -> subtitle -> branding -> metadata).
-    assert all(c.status is ClipStatus.READY for c in clips)
+    # way to APPROVED (render -> subtitle -> branding -> metadata -> qa).
+    assert all(c.status is ClipStatus.APPROVED for c in clips)
 
     # render_object_keys() returns .mp4 (clean render + .sub/.branded siblings)
     # AND .thumb.jpg names; split by suffix to assert exactly-once per stage.
@@ -75,6 +75,10 @@ async def test_crash_between_commit_and_ack_is_idempotent(slice_env, monkeypatch
     thumb_keys = [k for k in all_keys if k.endswith(".thumb.jpg")]
     assert thumb_keys == sorted(f"{c.id}.thumb.jpg" for c in clips)
     assert len(thumb_keys) == 2
+    # exactly ONE compliance verdict per clip: no duplicate QA on redelivery
+    compliance = await env.compliance_events()
+    assert len(compliance) == 2
+    assert all(c.event_type == "qa.approved" for c in compliance)
 
     # The redelivered clip_discovery task is acked on the dedup path -> all SUCCEEDED.
     statuses = await env.task_statuses()

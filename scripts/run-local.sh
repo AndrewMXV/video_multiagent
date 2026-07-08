@@ -23,7 +23,17 @@ VPIPE="${VPIPE_BIN:-.venv/bin/vpipe}"
 start() {
     mkdir -p "$RUN_DIR/logs"
     if [[ -f "$PID_FILE" ]]; then
-        echo "pid file $PID_FILE exists — run 'stop' first (or delete it if stale)"; exit 1
+        # self-heal from a fully-dead stack (e.g. the process crashed): only a
+        # LIVE pid blocks a new start; a stale file is cleaned automatically.
+        local any_alive=0
+        while read -r pid _name; do
+            kill -0 "$pid" 2>/dev/null && any_alive=1
+        done < "$PID_FILE"
+        if [[ "$any_alive" == "1" ]]; then
+            echo "stack already running — run 'stop' first"; exit 1
+        fi
+        echo "stale pid file (all processes dead) — cleaning up"
+        rm -f "$PID_FILE"
     fi
     : > "$PID_FILE"
     # ONE process for the whole stack: the local profile's event bus is

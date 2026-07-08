@@ -69,9 +69,9 @@ async def test_slice_movie_to_clips_end_to_end(slice_env):
     # -> DiscoverClips -> Clip persistence, unmangled).
     clips = sorted(await env.list_clips(movie_id), key=lambda c: c.start_time)
     assert len(clips) == 2
-    # render -> subtitle -> branding -> metadata fan-outs carried both clips to
-    # READY -- the pipeline's new terminal (SEO metadata + thumbnail present).
-    assert all(c.status is ClipStatus.READY for c in clips)
+    # render -> subtitle -> branding -> metadata -> qa fan-outs carried both clips
+    # to APPROVED -- the pipeline's new terminal (the publish gate passed).
+    assert all(c.status is ClipStatus.APPROVED for c in clips)
     assert [(c.start_time, c.end_time) for c in clips] == [(0.0, 16.0), (30.0, 48.0)]
     assert clips[0].viral_score == 0.9 and clips[0].emotion == "joy"
     assert clips[0].transcript == "This is a fake transcript. It is deterministic for tests."
@@ -152,8 +152,8 @@ async def test_slice_movie_to_clips_end_to_end(slice_env):
     # set now includes the TWO video_cutter render tasks (one per discovered clip).
     statuses = await env.task_statuses()
     # library_scanner, transcription, movie_analysis, clip_discovery, 2x video_cutter
-    # (render fan-out), 2x subtitle, 2x branding, 2x metadata = 12.
-    assert len(statuses) >= 12
+    # (render fan-out), 2x subtitle, 2x branding, 2x metadata, 2x qa = 14.
+    assert len(statuses) >= 14
     assert all(s is TaskStatus.SUCCEEDED for s in statuses), statuses
     cutter_tasks = await env.tasks_for("video_cutter")
     assert len(cutter_tasks) == 2
@@ -199,6 +199,14 @@ async def test_slice_movie_to_clips_end_to_end(slice_env):
             + b"-" + branded_bytes[:16]
         )
         assert await env.get_object("media", thumb_key) == expected_thumb
+
+    # The qa fan-out dispatched one task per clip; both verdicts APPROVED.
+    qa_tasks = await env.tasks_for("qa")
+    assert len(qa_tasks) == 2
+    assert all(t.status is TaskStatus.SUCCEEDED for t in qa_tasks), qa_tasks
+    assert all(c.qa_reasons == [] for c in clips)
+    compliance = await env.compliance_events()
+    assert [c.event_type for c in compliance] == ["qa.approved", "qa.approved"]
 
     # D3: exactly ONE correlation_id threads every outbox row of the run
     # (movie.added, movie.scanned, transcript.generated, movie.analyzed,

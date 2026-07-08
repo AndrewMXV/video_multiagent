@@ -73,3 +73,14 @@ class ClipReady(DomainEvent):
     movie_id: UUID
     bucket: str
     key: str
+
+
+@register
+class ClipChecked(DomainEvent):
+    """A clip passed the QA gate — with an APPROVED or REJECTED verdict."""
+
+    event_type: ClassVar[str] = "clip.checked"
+
+    clip_id: UUID
+    movie_id: UUID
+    approved: bool

@@ -263,3 +263,43 @@ def test_mark_ready_guard_first_rejects_empty_title_and_thumb() -> None:
         clip.mark_ready(title="T", description="D", hashtags=["#a"],
                         thumb_bucket="", thumb_key="k.jpg")
     assert clip.status is ClipStatus.BRANDED and clip.seo_title is None
+
+
+def _ready_clip():
+    clip = _branded_clip_for_ready()
+    clip.mark_ready(title="T", description="D", hashtags=["#a"],
+                    thumb_bucket="media", thumb_key="renders/m-1/x.thumb.jpg")
+    clip.pull_events()
+    return clip
+
+
+def test_mark_approved_transitions_and_records_checked() -> None:
+    clip = _ready_clip()
+    clip.mark_approved()
+    assert clip.status is ClipStatus.APPROVED
+    assert clip.qa_reasons == []
+    ((ev, _m),) = clip.pull_events()
+    assert ev.event_type == "clip.checked" and ev.approved is True
+    assert ev.movie_id == clip.movie_id
+
+
+def test_mark_rejected_records_reasons_and_checked() -> None:
+    clip = _ready_clip()
+    clip.mark_rejected(reasons=["audio_silence: mean -72.0dB"])
+    assert clip.status is ClipStatus.REJECTED
+    assert clip.qa_reasons == ["audio_silence: mean -72.0dB"]
+    ((ev, _m),) = clip.pull_events()
+    assert ev.event_type == "clip.checked" and ev.approved is False
+
+
+def test_qa_verdicts_are_guard_first() -> None:
+    branded = _branded_clip_for_ready()
+    with pytest.raises(InvalidStateTransition):
+        branded.mark_approved()          # not READY yet
+    ready = _ready_clip()
+    with pytest.raises(InvariantViolation):
+        ready.mark_rejected(reasons=[])  # rejection REQUIRES reasons
+    assert ready.status is ClipStatus.READY
+    ready.mark_approved()
+    with pytest.raises(InvalidStateTransition):
+        ready.mark_rejected(reasons=["x"])  # terminal already

@@ -182,6 +182,20 @@ class SliceEnv:
             p.name for pat in ("*.mp4", "*.jpg") for p in renders.rglob(pat)
         )
 
+    async def compliance_events(self):
+        """All compliance rows for THIS tenant, oldest first."""
+        from sqlalchemy import select
+
+        from vpipe.contexts.compliance.infrastructure import ComplianceEventORM
+
+        async with self.container.session_factory() as session:
+            result = await session.execute(
+                select(ComplianceEventORM)
+                .where(ComplianceEventORM.tenant_id == self.tenant.id)
+                .order_by(ComplianceEventORM.created_at)
+            )
+            return list(result.scalars().all())
+
     def render_prefix(self, movie) -> str:
         """The grouped-render key prefix for ``movie``: renders/{slug}-{id8}."""
         from vpipe.contexts.movies.media_paths import render_folder
