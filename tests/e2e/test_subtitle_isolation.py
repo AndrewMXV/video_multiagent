@@ -61,24 +61,26 @@ async def test_terminal_subtitle_failure_is_isolated_to_one_clip(slice_env, monk
     assert state.status is WorkflowStatus.RUNNING, state
 
     clips = sorted(await env.list_clips(movie_id), key=lambda c: c.start_time)
+    prefix = env.render_prefix(await env.get_movie(movie_id))
     assert len(clips) == 2
     clip_a, clip_b = clips
     assert (clip_a.start_time, clip_b.start_time) == (0.0, 30.0)
 
     # Both clips rendered (the render stage was never touched): their clean render
     # objects both exist, carrying their distinct canned bytes.
-    assert clip_a.render_key == f"renders/{clip_a.id}.mp4"
-    assert clip_b.render_key == f"renders/{clip_b.id}.mp4"
-    assert await env.get_object("media", f"renders/{clip_a.id}.mp4") == b"FAKE-RENDER-0.000-16.000"
-    assert await env.get_object("media", f"renders/{clip_b.id}.mp4") == b"FAKE-RENDER-30.000-48.000"
+    assert clip_a.render_key == f"{prefix}/{clip_a.id}.mp4"
+    assert clip_b.render_key == f"{prefix}/{clip_b.id}.mp4"
+    assert await env.get_object("media", f"{prefix}/{clip_a.id}.mp4") == b"FAKE-RENDER-0.000-16.000"
+    render_b = await env.get_object("media", f"{prefix}/{clip_b.id}.mp4")
+    assert render_b == b"FAKE-RENDER-30.000-48.000"
 
     # Clip B (copy-through) subtitled cleanly: SUBTITLED, with a .sub.mp4 object
     # that is the render bytes verbatim (no VIDEO port involved).
     assert clip_b.status is ClipStatus.SUBTITLED
     assert clip_b.subtitled_bucket == "media"
-    assert clip_b.subtitled_key == f"renders/{clip_b.id}.sub.mp4"
+    assert clip_b.subtitled_key == f"{prefix}/{clip_b.id}.sub.mp4"
     assert (
-        await env.get_object("media", f"renders/{clip_b.id}.sub.mp4")
+        await env.get_object("media", f"{prefix}/{clip_b.id}.sub.mp4")
         == b"FAKE-RENDER-30.000-48.000"
     )
 

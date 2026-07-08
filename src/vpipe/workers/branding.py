@@ -63,7 +63,9 @@ class Branding(Worker):
 
         storage = ctx.resolver.resolve(ProviderKind.STORAGE)
 
-        key = f"renders/{clip.id}.branded.mp4"
+        # Derived key: same folder as the subtitled artifact (grouped per
+        # movie) — renders/{folder}/{clip_id}.sub.mp4 -> .branded.mp4.
+        key = clip.subtitled_key.removesuffix(".sub.mp4") + ".branded.mp4"
         ref = ObjectRef(bucket=_MEDIA_BUCKET, key=key)
 
         with tempfile.TemporaryDirectory() as td:

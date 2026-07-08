@@ -57,15 +57,16 @@ async def test_terminal_render_failure_is_isolated_to_one_clip(slice_env, monkey
     assert state.status is WorkflowStatus.RUNNING, state
 
     clips = sorted(await env.list_clips(movie_id), key=lambda c: c.start_time)
+    prefix = env.render_prefix(await env.get_movie(movie_id))
     assert len(clips) == 2
     clip_a, clip_b = clips
 
     # Clip B rendered to a real object carrying its distinct canned bytes.
     assert clip_b.status is ClipStatus.RENDERED
     assert clip_b.render_bucket == "media"
-    assert clip_b.render_key == f"renders/{clip_b.id}.mp4"
+    assert clip_b.render_key == f"{prefix}/{clip_b.id}.mp4"
     assert (
-        await env.get_object("media", f"renders/{clip_b.id}.mp4")
+        await env.get_object("media", f"{prefix}/{clip_b.id}.mp4")
         == b"FAKE-RENDER-30.000-48.000"
     )
 

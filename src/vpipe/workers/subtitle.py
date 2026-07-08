@@ -76,7 +76,9 @@ class Subtitle(Worker):
             style=SubtitleStyle(),
         )
 
-        key = f"renders/{clip.id}.sub.mp4"
+        # Derived key: same folder as the render (grouped per movie), decided
+        # once by video_cutter — renders/{folder}/{clip_id}.mp4 -> .sub.mp4.
+        key = clip.render_key.removesuffix(".mp4") + ".sub.mp4"
         ref = ObjectRef(bucket=_MEDIA_BUCKET, key=key)
 
         with tempfile.TemporaryDirectory() as td:

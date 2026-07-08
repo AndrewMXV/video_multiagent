@@ -65,24 +65,25 @@ async def test_terminal_branding_failure_is_isolated_to_one_clip(slice_env, monk
     assert state.status is WorkflowStatus.RUNNING, state
 
     clips = sorted(await env.list_clips(movie_id), key=lambda c: c.start_time)
+    prefix = env.render_prefix(await env.get_movie(movie_id))
     assert len(clips) == 2
     clip_a, clip_b = clips
     assert (clip_a.start_time, clip_b.start_time) == (0.0, 30.0)
 
     # Both clips subtitled (the subtitle stage was never touched): their .sub.mp4
     # objects both exist.
-    assert clip_a.subtitled_key == f"renders/{clip_a.id}.sub.mp4"
-    assert clip_b.subtitled_key == f"renders/{clip_b.id}.sub.mp4"
+    assert clip_a.subtitled_key == f"{prefix}/{clip_a.id}.sub.mp4"
+    assert clip_b.subtitled_key == f"{prefix}/{clip_b.id}.sub.mp4"
 
     # Clip B branded cleanly (overlay path): BRANDED, with a .branded.mp4 object that is
     # the fake overlay of the logo onto its subtitled bytes -- derived independently.
     assert clip_b.status is ClipStatus.BRANDED
     assert clip_b.branded_bucket == "media"
-    assert clip_b.branded_key == f"renders/{clip_b.id}.branded.mp4"
-    sub_b = await env.get_object("media", f"renders/{clip_b.id}.sub.mp4")
+    assert clip_b.branded_key == f"{prefix}/{clip_b.id}.branded.mp4"
+    sub_b = await env.get_object("media", f"{prefix}/{clip_b.id}.sub.mp4")
     logo_digest = hashlib.sha1(_LOGO_BYTES).hexdigest()[:8].encode()
     assert (
-        await env.get_object("media", f"renders/{clip_b.id}.branded.mp4")
+        await env.get_object("media", f"{prefix}/{clip_b.id}.branded.mp4")
         == b"FAKE-BRAND-" + logo_digest + b"-" + sub_b[:16]
     )
 

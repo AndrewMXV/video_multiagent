@@ -56,6 +56,7 @@ async def test_slice_movie_to_clips_end_to_end(slice_env):
 
     # movie advanced REGISTERED -> SCANNED -> TRANSCRIBED -> ANALYZED
     movie = await env.get_movie(movie_id)
+    prefix = env.render_prefix(movie)  # grouped renders: renders/{slug}-{id8}
     assert movie is not None
     assert movie.status is MovieStatus.ANALYZED
 
@@ -82,13 +83,13 @@ async def test_slice_movie_to_clips_end_to_end(slice_env):
     # carrying FakeVideoProcessor's distinct per-span canned bytes, and the clip
     # aggregate records that exact object key.
     for clip in clips:
-        key = f"renders/{clip.id}.mp4"
+        key = f"{prefix}/{clip.id}.mp4"
         assert clip.render_bucket == "media"
         assert clip.render_key == key
         expected = f"FAKE-RENDER-{clip.start_time:.3f}-{clip.end_time:.3f}".encode()
         assert await env.get_object("media", key) == expected
-    obj0 = await env.get_object("media", f"renders/{clips[0].id}.mp4")
-    obj1 = await env.get_object("media", f"renders/{clips[1].id}.mp4")
+    obj0 = await env.get_object("media", f"{prefix}/{clips[0].id}.mp4")
+    obj1 = await env.get_object("media", f"{prefix}/{clips[1].id}.mp4")
     assert obj0 == b"FAKE-RENDER-0.000-16.000"
     assert obj1 == b"FAKE-RENDER-30.000-48.000"
 
@@ -104,9 +105,9 @@ async def test_slice_movie_to_clips_end_to_end(slice_env):
     assert ass_a, "clip A overlaps speech -> a non-empty ASS doc (burn path)"
     digest_a = hashlib.sha1(ass_a.encode()).hexdigest()[:8].encode()
     expected_sub_a = b"FAKE-SUB-" + digest_a + b"-" + obj0[:16]
-    assert await env.get_object("media", f"renders/{clips[0].id}.sub.mp4") == expected_sub_a
+    assert await env.get_object("media", f"{prefix}/{clips[0].id}.sub.mp4") == expected_sub_a
     assert clips[0].subtitled_bucket == "media"
-    assert clips[0].subtitled_key == f"renders/{clips[0].id}.sub.mp4"
+    assert clips[0].subtitled_key == f"{prefix}/{clips[0].id}.sub.mp4"
 
     #   Clip B [30.0, 48.0) has NO speech overlap, so build_ass returns "" and the
     #   worker takes the COPY-THROUGH path: it republishes the render bytes verbatim
@@ -114,9 +115,9 @@ async def test_slice_movie_to_clips_end_to_end(slice_env):
     #   therefore byte-for-byte the render object.
     ass_b = build_ass(_FAKE_SEGMENTS, clip_start=30.0, clip_end=48.0, style=SubtitleStyle())
     assert ass_b == "", "clip B has no speech overlap -> empty ASS (copy-through)"
-    assert await env.get_object("media", f"renders/{clips[1].id}.sub.mp4") == obj1
+    assert await env.get_object("media", f"{prefix}/{clips[1].id}.sub.mp4") == obj1
     assert clips[1].subtitled_bucket == "media"
-    assert clips[1].subtitled_key == f"renders/{clips[1].id}.sub.mp4"
+    assert clips[1].subtitled_key == f"{prefix}/{clips[1].id}.sub.mp4"
 
     # Copy-through vs burn are genuinely different objects (the clean render is NOT
     # what the burn path produced), so the byte asserts above are load-bearing.
@@ -130,19 +131,19 @@ async def test_slice_movie_to_clips_end_to_end(slice_env):
     # re-derivation, so each object is checked against a computation the worker didn't do.
     logo_digest = hashlib.sha1(_LOGO_BYTES).hexdigest()[:8].encode()
     for clip in clips:
-        sub_bytes = await env.get_object("media", f"renders/{clip.id}.sub.mp4")
+        sub_bytes = await env.get_object("media", f"{prefix}/{clip.id}.sub.mp4")
         expected_branded = b"FAKE-BRAND-" + logo_digest + b"-" + sub_bytes[:16]
-        got = await env.get_object("media", f"renders/{clip.id}.branded.mp4")
+        got = await env.get_object("media", f"{prefix}/{clip.id}.branded.mp4")
         assert got == expected_branded
         assert clip.branded_bucket == "media"
-        assert clip.branded_key == f"renders/{clip.id}.branded.mp4"
+        assert clip.branded_key == f"{prefix}/{clip.id}.branded.mp4"
 
     # The clean renders AND their .sub.mp4 siblings are STILL present -- branding adds
     # a new .branded.mp4 object; it does not remove or mutate the upstream artifacts.
-    assert await env.get_object("media", f"renders/{clips[0].id}.mp4") == obj0
-    assert await env.get_object("media", f"renders/{clips[1].id}.mp4") == obj1
-    assert await env.get_object("media", f"renders/{clips[0].id}.sub.mp4") == expected_sub_a
-    assert await env.get_object("media", f"renders/{clips[1].id}.sub.mp4") == obj1
+    assert await env.get_object("media", f"{prefix}/{clips[0].id}.mp4") == obj0
+    assert await env.get_object("media", f"{prefix}/{clips[1].id}.mp4") == obj1
+    assert await env.get_object("media", f"{prefix}/{clips[0].id}.sub.mp4") == expected_sub_a
+    assert await env.get_object("media", f"{prefix}/{clips[1].id}.sub.mp4") == obj1
 
     # movie.analyzed v2 observability landed on the aggregate (movie.meta).
     assert movie.meta["analysis"]["reasons"]

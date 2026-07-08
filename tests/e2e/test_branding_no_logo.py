@@ -31,6 +31,7 @@ async def test_branding_copy_through_when_no_logo(slice_env):
     assert len(state.result["clip_ids"]) == 2
 
     clips = sorted(await env.list_clips(movie_id), key=lambda c: c.start_time)
+    prefix = env.render_prefix(await env.get_movie(movie_id))
     assert len(clips) == 2
     # Both clips reached BRANDED despite no logo (copy-through path).
     assert all(c.status is ClipStatus.BRANDED for c in clips)
@@ -39,11 +40,11 @@ async def test_branding_copy_through_when_no_logo(slice_env):
     # the subtitled bytes unchanged, never invoking the VIDEO port. (This holds for both
     # the burn-path clip A and the copy-through clip B.)
     for clip in clips:
-        sub_bytes = await env.get_object("media", f"renders/{clip.id}.sub.mp4")
-        branded_bytes = await env.get_object("media", f"renders/{clip.id}.branded.mp4")
+        sub_bytes = await env.get_object("media", f"{prefix}/{clip.id}.sub.mp4")
+        branded_bytes = await env.get_object("media", f"{prefix}/{clip.id}.branded.mp4")
         assert branded_bytes == sub_bytes
         assert clip.branded_bucket == "media"
-        assert clip.branded_key == f"renders/{clip.id}.branded.mp4"
+        assert clip.branded_key == f"{prefix}/{clip.id}.branded.mp4"
 
     # Both branding tasks SUCCEEDED (copy-through acks cleanly, no DLQ).
     branding_tasks = await env.tasks_for("branding")

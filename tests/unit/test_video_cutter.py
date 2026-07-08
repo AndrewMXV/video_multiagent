@@ -245,8 +245,9 @@ async def test_video_cutter_renders_and_marks_clip() -> None:
     assert len(render_events) == 1
     assert render_events[0].movie_id == movie.id
 
-    # render object written to storage under renders/<clip_id>.mp4
-    key = f"renders/{clip.id}.mp4"
+    # render object grouped per movie: renders/{title-slug}-{id8}/{clip_id}.mp4
+    from vpipe.contexts.movies.media_paths import render_folder
+    key = f"renders/{render_folder(movie.title, movie.id)}/{clip.id}.mp4"
     assert storage.put_calls and any(k == key for k in storage.put_keys)
     put_ref, _ = storage.put_calls[-1]
     assert put_ref.bucket == "media"

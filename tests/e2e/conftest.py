@@ -164,7 +164,8 @@ class SliceEnv:
         """The clip-id basenames of every render object in THIS tenant's storage.
 
         Walks the local-FS storage root directly (the StorageProvider port has no
-        list capability) at ``<root>/media/t/<tenant>/renders/*.mp4`` and returns
+        list capability) at ``<root>/media/t/<tenant>/renders/<movie-folder>/*.mp4``
+        (renders are grouped per movie: ``{title-slug}-{movie_id[:8]}/``) and returns
         filenames with suffixes ``.mp4`` (render), ``.sub.mp4`` (subtitled), and
         ``.branded.mp4`` (branded). Callers must filter by suffix for their use case.
         """
@@ -176,7 +177,13 @@ class SliceEnv:
         )
         if not renders.is_dir():
             return []
-        return sorted(p.name for p in renders.glob("*.mp4"))
+        return sorted(p.name for p in renders.rglob("*.mp4"))
+
+    def render_prefix(self, movie) -> str:
+        """The grouped-render key prefix for ``movie``: renders/{slug}-{id8}."""
+        from vpipe.contexts.movies.media_paths import render_folder
+
+        return f"renders/{render_folder(movie.title, movie.id)}"
 
     def _storage(self, tenant_ctx: TenantContext | None = None) -> StorageProvider:
         """Tenant-scoped storage exactly as the workers see it.

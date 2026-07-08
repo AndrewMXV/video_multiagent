@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import ClassVar
 
 from vpipe.contexts.clips.domain import Clip, ClipStatus
+from vpipe.contexts.movies.media_paths import render_folder
 from vpipe.core.errors import InvariantViolation
 from vpipe.core.ids import ClipId
 from vpipe.core.ports.plugins import ProviderKind
@@ -66,7 +67,11 @@ class VideoCutter(Worker):
             await video.render_clip(
                 src, out, start=clip.start_time, end=clip.end_time, profile=RenderProfile()
             )
-            key = f"renders/{clip.id}.mp4"
+            # Grouped renders: every artifact of one movie lands in one folder
+            # (readable title slug + id prefix). Downstream stages DERIVE their
+            # keys from this one, so the folder is decided exactly once, here.
+            folder = render_folder(movie.title, movie.id)
+            key = f"renders/{folder}/{clip.id}.mp4"
             ref = ObjectRef(bucket=_MEDIA_BUCKET, key=key)
             await storage.put(ref, out.read_bytes(), content_type="video/mp4")
 
