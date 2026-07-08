@@ -38,6 +38,11 @@ dev = [
 whisper = [
     "faster-whisper>=1.2",
 ]
+# YouTube publishing (youtube provider + `vpipe youtube-auth`). Lazy imports.
+youtube = [
+    "google-api-python-client>=2.100",
+    "google-auth-oauthlib>=1.0",
+]
 
 [project.scripts]
 vpipe = "vpipe.interfaces.cli:app"

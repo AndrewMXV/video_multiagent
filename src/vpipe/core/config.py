@@ -111,6 +111,15 @@ class LlmSettings(BaseModel):
     sdk_max_retries: int = 2
 
 
+class PublisherSettings(BaseModel):
+    """Publishing provider selector plus YouTube-specific knobs."""
+
+    provider: Literal["fake", "youtube"] = "fake"
+    privacy_status: Literal["private", "unlisted", "public"] = "private"
+    client_secret_path: str = ".secrets/client_secret.json"
+    token_path: str = ".secrets/youtube_token.json"
+
+
 class ClipRulesSettings(BaseModel):
     """Deterministic candidate-clip filtering rules (consumed by MovieAnalysis)."""
 
@@ -146,6 +155,7 @@ class Settings(BaseSettings):
     video: VideoSettings = VideoSettings()
     stt: SttSettings = SttSettings()
     llm: LlmSettings = LlmSettings()
+    publisher: PublisherSettings = PublisherSettings()
     clip_rules: ClipRulesSettings = ClipRulesSettings()
     workers: WorkerRuntimeSettings = WorkerRuntimeSettings()
 

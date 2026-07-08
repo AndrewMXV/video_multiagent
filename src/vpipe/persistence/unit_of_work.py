@@ -21,6 +21,7 @@ from vpipe.contexts.movies.infrastructure import (
     SqlAlchemyMovieRepository,
     SqlAlchemyTranscriptRepository,
 )
+from vpipe.contexts.publishing.infrastructure import PublicationsRepo
 from vpipe.core.clock import Clock
 from vpipe.core.errors import InvariantViolation
 from vpipe.core.events import DomainEvent, EventMeta
@@ -90,6 +91,7 @@ class SqlAlchemyUnitOfWork:
         self.clips: SqlAlchemyClipRepository | None = None
         self.transcripts: SqlAlchemyTranscriptRepository | None = None
         self.compliance: ComplianceRepo | None = None
+        self.publications: PublicationsRepo | None = None
         self._processed_tasks: SqlAlchemyProcessedTaskRepository | None = None
 
     async def __aenter__(self) -> SqlAlchemyUnitOfWork:
@@ -98,6 +100,7 @@ class SqlAlchemyUnitOfWork:
         self.clips = SqlAlchemyClipRepository(self._session, self.tenant)
         self.transcripts = SqlAlchemyTranscriptRepository(self._session, self.tenant)
         self.compliance = ComplianceRepo(self._session, self.tenant.tenant_id)
+        self.publications = PublicationsRepo(self._session, self.tenant.tenant_id)
         self._processed_tasks = None
         self._events = []
         return self
@@ -114,6 +117,7 @@ class SqlAlchemyUnitOfWork:
             self.clips = None
             self.transcripts = None
             self.compliance = None
+            self.publications = None
             self._processed_tasks = None
 
     @property
