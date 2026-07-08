@@ -207,3 +207,45 @@ async def test_branded_ref_roundtrips(session_factory) -> None:
     assert reloaded.subtitled_key == f"{clip.id}.ass.mp4"
     assert reloaded.branded_bucket == "renders"
     assert reloaded.branded_key == f"{clip.id}.branded.mp4"
+
+
+
+async def test_ready_metadata_roundtrips(session_factory) -> None:
+    """READY status + all metadata columns survive a fresh-session reload."""
+    tenant = new_tenant_id()
+    ctx = TenantContext(tenant_id=tenant)
+    movie_id = new_movie_id()
+    clip = Clip.discover(tenant, movie_id, TimeRange(10.0, 25.0))
+
+    async with session_factory() as session:
+        await _insert_movie(session, tenant, movie_id)
+        repo = SqlAlchemyClipRepository(session, ctx)
+        await repo.add(clip)
+        await session.commit()
+
+    clip.mark_rendered(bucket="media", key=f"renders/m-1/{clip.id}.mp4")
+    clip.mark_subtitled(bucket="media", key=f"renders/m-1/{clip.id}.sub.mp4")
+    clip.mark_branded(bucket="media", key=f"renders/m-1/{clip.id}.branded.mp4")
+    clip.mark_ready(
+        title="Great Title", description="Nice description.",
+        hashtags=["#a", "#b"], thumb_bucket="media",
+        thumb_key=f"renders/m-1/{clip.id}.thumb.jpg",
+    )
+
+    async with session_factory() as session:
+        repo = SqlAlchemyClipRepository(session, ctx)
+        await repo.update(clip)
+        await session.commit()
+
+    async with session_factory() as session:
+        repo = SqlAlchemyClipRepository(session, ctx)
+        reloaded = await repo.get(clip.id)
+
+    assert reloaded is not None
+    assert reloaded.status is ClipStatus.READY
+    assert reloaded.seo_title == "Great Title"
+    assert reloaded.seo_description == "Nice description."
+    assert reloaded.hashtags == ["#a", "#b"]
+    assert (reloaded.thumb_bucket, reloaded.thumb_key) == (
+        "media", f"renders/m-1/{clip.id}.thumb.jpg",
+    )

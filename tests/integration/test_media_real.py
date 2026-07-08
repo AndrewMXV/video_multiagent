@@ -163,3 +163,31 @@ async def test_whisper_local_transcribes_sample() -> None:
     transcript = await provider.transcribe(_FIX / "sample.mp4")
     assert isinstance(transcript.language, str) and transcript.language
     assert isinstance(transcript.segments, list)
+
+
+@ffmpeg_only
+async def test_ffmpeg_make_thumbnail_multiline_unicode(tmp_path) -> None:
+    from vpipe.core.ports.video import RenderProfile, ThumbStyle
+    from vpipe.plugins.video_ffmpeg import FfmpegVideoProcessor
+
+    v = FfmpegVideoProcessor()
+    rendered = tmp_path / "r.mp4"
+    await v.render_clip(
+        _FIX / "sample.mp4", rendered, start=0.25, end=1.75, profile=RenderProfile()
+    )
+    title = tmp_path / "title.txt"
+    title.write_text("КАК Я ОБМАНУЛ\nВЕСЬ ИНТЕРНЕТ", encoding="utf-8")
+    out = tmp_path / "thumb.jpg"
+    await v.make_thumbnail(rendered, out, title_text=title, style=ThumbStyle())
+    assert out.stat().st_size > 10_000  # a real photographic JPEG, not a stub
+    info_argv = [
+        "ffprobe", "-v", "error", "-show_entries", "stream=width,height,codec_name",
+        "-of", "json", str(out),
+    ]
+    import asyncio as _a
+    import json as _json
+    proc = await _a.create_subprocess_exec(*info_argv, stdout=_a.subprocess.PIPE)
+    raw, _ = await proc.communicate()
+    stream = _json.loads(raw)["streams"][0]
+    assert (stream["width"], stream["height"]) == (1080, 1920)
+    assert stream["codec_name"] == "mjpeg"

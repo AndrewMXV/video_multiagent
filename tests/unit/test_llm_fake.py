@@ -47,3 +47,15 @@ async def test_config_canned_override_wins() -> None:
 def test_factory_declares_kind_and_name() -> None:
     assert FakeLlmFactory.kind is ProviderKind.LLM and FakeLlmFactory.name == "fake"
     assert isinstance(FakeLlmFactory().create(FakeLlmConfig()), FakeLlmProvider)
+
+
+async def test_fake_llm_serves_canned_clip_meta() -> None:
+    """The Metadata worker's schema is served by the same canned-dict mechanism."""
+    from vpipe.contexts.clips.metadata import ClipMeta
+
+    provider = FakeLlmProvider(FakeLlmConfig())
+    sc = await provider.complete_structured(
+        [LlmMessage(role="user", content="x")], schema=ClipMeta
+    )
+    assert sc.output.title and sc.output.description
+    assert all(t.startswith("#") for t in sc.output.hashtags)

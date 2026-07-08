@@ -111,3 +111,26 @@ def test_factories_declare_kind_and_name() -> None:
     s_factory = FakeSttFactory()
     s_instance = s_factory.create(FakeSttFactory.config_model())
     assert isinstance(s_instance, FakeSttProvider)
+
+
+async def test_fake_make_thumbnail_derives_from_title_and_src(tmp_path: Path) -> None:
+    import hashlib
+
+    from vpipe.core.ports.video import ThumbStyle
+
+    v = FakeVideoProcessor()
+    src = tmp_path / "in.mp4"
+    src.write_bytes(b"BRANDED-CLIP-BYTES-0123456789")
+    title = tmp_path / "title.txt"
+    title.write_text("LINE ONE\nLINE TWO", encoding="utf-8")
+    out = tmp_path / "thumb.jpg"
+    await v.make_thumbnail(src, out, title_text=title, style=ThumbStyle())
+    expected = (
+        b"FAKE-THUMB-"
+        + hashlib.sha1(title.read_bytes()).hexdigest()[:8].encode()
+        + b"-" + src.read_bytes()[:16]
+    )
+    assert out.read_bytes() == expected
+    title.write_text("OTHER", encoding="utf-8")
+    await v.make_thumbnail(src, out, title_text=title, style=ThumbStyle())
+    assert out.read_bytes() != expected

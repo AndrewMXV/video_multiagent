@@ -69,9 +69,9 @@ async def test_slice_movie_to_clips_end_to_end(slice_env):
     # -> DiscoverClips -> Clip persistence, unmangled).
     clips = sorted(await env.list_clips(movie_id), key=lambda c: c.start_time)
     assert len(clips) == 2
-    # The render join fed the subtitle fan-out (RENDERED -> SUBTITLED), which fed the
-    # branding fan-out, carrying both clips to BRANDED -- the pipeline's new terminal.
-    assert all(c.status is ClipStatus.BRANDED for c in clips)
+    # render -> subtitle -> branding -> metadata fan-outs carried both clips to
+    # READY -- the pipeline's new terminal (SEO metadata + thumbnail present).
+    assert all(c.status is ClipStatus.READY for c in clips)
     assert [(c.start_time, c.end_time) for c in clips] == [(0.0, 16.0), (30.0, 48.0)]
     assert clips[0].viral_score == 0.9 and clips[0].emotion == "joy"
     assert clips[0].transcript == "This is a fake transcript. It is deterministic for tests."
@@ -152,8 +152,8 @@ async def test_slice_movie_to_clips_end_to_end(slice_env):
     # set now includes the TWO video_cutter render tasks (one per discovered clip).
     statuses = await env.task_statuses()
     # library_scanner, transcription, movie_analysis, clip_discovery, 2x video_cutter
-    # (render fan-out), 2x subtitle (subtitle fan-out), 2x branding (branding fan-out) = 10.
-    assert len(statuses) >= 10
+    # (render fan-out), 2x subtitle, 2x branding, 2x metadata = 12.
+    assert len(statuses) >= 12
     assert all(s is TaskStatus.SUCCEEDED for s in statuses), statuses
     cutter_tasks = await env.tasks_for("video_cutter")
     assert len(cutter_tasks) == 2
@@ -168,6 +168,37 @@ async def test_slice_movie_to_clips_end_to_end(slice_env):
     branding_tasks = await env.tasks_for("branding")
     assert len(branding_tasks) == 2
     assert all(t.status is TaskStatus.SUCCEEDED for t in branding_tasks), branding_tasks
+
+    # The metadata fan-out dispatched one task per branded clip, and both SUCCEEDED.
+    metadata_tasks = await env.tasks_for("metadata")
+    assert len(metadata_tasks) == 2
+    assert all(t.status is TaskStatus.SUCCEEDED for t in metadata_tasks), metadata_tasks
+
+    # SEO metadata persisted: the canned FakeLlm ClipMeta, deterministically
+    # normalized, lands on the clip columns; thumbnails land next to the other
+    # artifacts with the fake's content-derived bytes (the EXACT wrapped title
+    # reached the port).
+    from vpipe.contexts.clips.metadata import ClipMeta, MetaRules, normalize_metadata, wrap_title
+    from vpipe.core.ports.video import ThumbStyle
+    from vpipe.plugins.llm_fake import _DEFAULT_CANNED
+
+    canned = ClipMeta.model_validate(_DEFAULT_CANNED["ClipMeta"])
+    for clip in clips:
+        expected_meta = normalize_metadata(
+            canned, fallback_title="How I Tricked The Internet", rules=MetaRules()
+        )
+        assert clip.seo_title == expected_meta.title
+        assert clip.hashtags == expected_meta.hashtags
+        thumb_key = f"{prefix}/{clip.id}.thumb.jpg"
+        assert clip.thumb_key == thumb_key
+        branded_bytes = await env.get_object("media", f"{prefix}/{clip.id}.branded.mp4")
+        wrapped = wrap_title(expected_meta.title, style=ThumbStyle()).encode()
+        import hashlib as _hashlib
+        expected_thumb = (
+            b"FAKE-THUMB-" + _hashlib.sha1(wrapped).hexdigest()[:8].encode()
+            + b"-" + branded_bytes[:16]
+        )
+        assert await env.get_object("media", thumb_key) == expected_thumb
 
     # D3: exactly ONE correlation_id threads every outbox row of the run
     # (movie.added, movie.scanned, transcript.generated, movie.analyzed,

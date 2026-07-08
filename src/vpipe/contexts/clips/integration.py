@@ -61,3 +61,15 @@ class ClipBranded(DomainEvent):
     movie_id: UUID
     bucket: str
     key: str
+
+
+@register
+class ClipReady(DomainEvent):
+    """A clip got SEO metadata + a cover thumbnail and is ready to publish."""
+
+    event_type: ClassVar[str] = "clip.ready"
+
+    clip_id: UUID
+    movie_id: UUID
+    bucket: str
+    key: str

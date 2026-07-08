@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 from vpipe.contexts.clips.integration import (
     ClipBranded,
     ClipDiscovered,
+    ClipReady,
     ClipRendered,
     ClipSubtitled,
 )
@@ -56,6 +57,7 @@ class ClipStatus(StrEnum):
     RENDERED = "rendered"
     SUBTITLED = "subtitled"
     BRANDED = "branded"
+    READY = "ready"
     PUBLISHED = "published"
     FAILED = "failed"
 
@@ -82,6 +84,11 @@ class Clip(BaseModel):
     subtitled_key: str | None = None
     branded_bucket: str | None = None
     branded_key: str | None = None
+    seo_title: str | None = None
+    seo_description: str | None = None
+    hashtags: list[str] = Field(default_factory=list)
+    thumb_bucket: str | None = None
+    thumb_key: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -192,6 +199,37 @@ class Clip(BaseModel):
         self.updated_at = datetime.now(UTC)
         self._record(
             ClipBranded(clip_id=self.id, movie_id=self.movie_id, bucket=bucket, key=key)
+        )
+
+    def mark_ready(
+        self,
+        *,
+        title: str,
+        description: str,
+        hashtags: list[str],
+        thumb_bucket: str,
+        thumb_key: str,
+    ) -> None:
+        """Transition BRANDED → READY, recording ``clip.ready``."""
+        if not title.strip():
+            raise InvariantViolation("seo title must be non-empty")
+        if not thumb_bucket or not thumb_key:
+            raise InvariantViolation("thumb ref bucket/key must be non-empty")
+        if self.status is not ClipStatus.BRANDED:
+            raise InvalidStateTransition(
+                f"clip {self.id}: cannot mark ready from {self.status.value!r}"
+            )
+        self.status = ClipStatus.READY
+        self.seo_title = title
+        self.seo_description = description
+        self.hashtags = list(hashtags)
+        self.thumb_bucket = thumb_bucket
+        self.thumb_key = thumb_key
+        self.updated_at = datetime.now(UTC)
+        self._record(
+            ClipReady(
+                clip_id=self.id, movie_id=self.movie_id, bucket=thumb_bucket, key=thumb_key
+            )
         )
 
     def pull_events(self) -> list[tuple[DomainEvent, EventMeta]]:

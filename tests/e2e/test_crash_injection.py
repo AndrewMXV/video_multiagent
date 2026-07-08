@@ -43,18 +43,18 @@ async def test_crash_between_commit_and_ack_is_idempotent(slice_env, monkeypatch
 
     # The clip_discovery redelivery dedup did not stall the render join, the subtitle
     # fan-out it feeds, OR the branding fan-out beyond that: both clips flowed all the
-    # way to BRANDED.
-    assert all(c.status is ClipStatus.BRANDED for c in clips)
+    # way to READY (render -> subtitle -> branding -> metadata).
+    assert all(c.status is ClipStatus.READY for c in clips)
 
-    # render_object_keys() globs "*.mp4", so it returns the clean renders AND their
-    # .sub.mp4 and .branded.mp4 siblings; split by suffix to assert exactly-once per
-    # stage (.branded.mp4 and .sub.mp4 both also end with ".mp4").
+    # render_object_keys() returns .mp4 (clean render + .sub/.branded siblings)
+    # AND .thumb.jpg names; split by suffix to assert exactly-once per stage.
     all_keys = env.render_object_keys()
     branded_keys = [k for k in all_keys if k.endswith(".branded.mp4")]
     sub_keys = [k for k in all_keys if k.endswith(".sub.mp4")]
     render_keys = [
         k for k in all_keys
-        if not k.endswith(".sub.mp4") and not k.endswith(".branded.mp4")
+        if k.endswith(".mp4")
+        and not k.endswith(".sub.mp4") and not k.endswith(".branded.mp4")
     ]
 
     # The render fan-out produced EXACTLY two render objects -- one per clip, never
@@ -71,6 +71,10 @@ async def test_crash_between_commit_and_ack_is_idempotent(slice_env, monkeypatch
     # overlay/copy-through on any redelivery of a branding task.
     assert branded_keys == sorted(f"{c.id}.branded.mp4" for c in clips)
     assert len(branded_keys) == 2
+    # exactly ONE thumbnail per clip: no duplicate metadata run on redelivery
+    thumb_keys = [k for k in all_keys if k.endswith(".thumb.jpg")]
+    assert thumb_keys == sorted(f"{c.id}.thumb.jpg" for c in clips)
+    assert len(thumb_keys) == 2
 
     # The redelivered clip_discovery task is acked on the dedup path -> all SUCCEEDED.
     statuses = await env.task_statuses()

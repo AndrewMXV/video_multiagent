@@ -19,7 +19,13 @@ from pydantic import BaseModel
 from vpipe.core.errors import InvariantViolation, RetryableError
 from vpipe.core.observability import get_logger
 from vpipe.core.ports.plugins import PluginFactory, ProviderKind
-from vpipe.core.ports.video import BrandProfile, MediaInfo, RenderProfile, VideoProcessor
+from vpipe.core.ports.video import (
+    BrandProfile,
+    MediaInfo,
+    RenderProfile,
+    ThumbStyle,
+    VideoProcessor,
+)
 
 _logger = get_logger(__name__)
 
@@ -183,6 +189,41 @@ class FfmpegVideoProcessor(VideoProcessor):
         if code != 0:
             raise RuntimeError(
                 f"ffmpeg exited {code} burning subtitles into {src}: "
+                f"{stderr.decode(errors='replace')}"
+            )
+
+    async def make_thumbnail(
+        self, src: Path, dst: Path, *, title_text: Path, style: ThumbStyle
+    ) -> None:
+        # Same lavfi-path discipline as burn_subtitles: the TITLE travels via
+        # textfile= with a plain controlled basename (cwd-relative), so user
+        # text never enters the filter string; fontfile is an absolute path
+        # with no lavfi metacharacters; src/dst are plain argv items.
+        basename = title_text.name
+        if not _SAFE_BASENAME_RE.match(basename):
+            raise InvariantViolation(
+                "thumbnail title filename must be a plain basename matching "
+                f"{_SAFE_BASENAME_RE.pattern!r} (got {basename!r})"
+            )
+        draw = (
+            f"thumbnail=n=90,drawtext=textfile={basename}"
+            f":fontfile={style.font_file}"
+            f":fontsize={style.font_size}"
+            f":fontcolor={style.font_colour}"
+            f":borderw={style.border_w}"
+            f":bordercolor={style.border_colour}"
+            f":x=(w-text_w)/2:y={style.margin_top}"
+        )
+        argv = [
+            "ffmpeg", "-y", "-i", str(src), "-vf", draw,
+            "-frames:v", "1", "-update", "1", str(dst),
+        ]
+        code, _stdout, stderr = await _run_subprocess(
+            argv, timeout_s=self._render_timeout_s, cwd=str(title_text.parent)
+        )
+        if code != 0:
+            raise RuntimeError(
+                f"ffmpeg exited {code} making thumbnail from {src}: "
                 f"{stderr.decode(errors='replace')}"
             )
 

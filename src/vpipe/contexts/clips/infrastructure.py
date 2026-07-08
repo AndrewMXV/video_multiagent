@@ -42,6 +42,11 @@ class ClipORM(Base, TenantMixin, TimestampMixin):
     subtitled_key: Mapped[str | None] = mapped_column(String, nullable=True)
     branded_bucket: Mapped[str | None] = mapped_column(String, nullable=True)
     branded_key: Mapped[str | None] = mapped_column(String, nullable=True)
+    seo_title: Mapped[str | None] = mapped_column(String, nullable=True)
+    seo_description: Mapped[str | None] = mapped_column(String, nullable=True)
+    hashtags: Mapped[list] = mapped_column(PortableJSON, default=list, nullable=False)
+    thumb_bucket: Mapped[str | None] = mapped_column(String, nullable=True)
+    thumb_key: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
 def _to_orm(clip: Clip) -> ClipORM:
@@ -64,6 +69,11 @@ def _to_orm(clip: Clip) -> ClipORM:
         subtitled_key=clip.subtitled_key,
         branded_bucket=clip.branded_bucket,
         branded_key=clip.branded_key,
+        seo_title=clip.seo_title,
+        seo_description=clip.seo_description,
+        hashtags=list(clip.hashtags),
+        thumb_bucket=clip.thumb_bucket,
+        thumb_key=clip.thumb_key,
         created_at=clip.created_at,
         updated_at=clip.updated_at,
     )
@@ -89,6 +99,11 @@ def _to_domain(orm: ClipORM) -> Clip:
         subtitled_key=orm.subtitled_key,
         branded_bucket=orm.branded_bucket,
         branded_key=orm.branded_key,
+        seo_title=orm.seo_title,
+        seo_description=orm.seo_description,
+        hashtags=list(orm.hashtags or []),
+        thumb_bucket=orm.thumb_bucket,
+        thumb_key=orm.thumb_key,
         created_at=orm.created_at,
         updated_at=orm.updated_at,
     )
@@ -147,6 +162,11 @@ class SqlAlchemyClipRepository:
         orm.subtitled_key = entity.subtitled_key
         orm.branded_bucket = entity.branded_bucket
         orm.branded_key = entity.branded_key
+        orm.seo_title = entity.seo_title
+        orm.seo_description = entity.seo_description
+        orm.hashtags = list(entity.hashtags)
+        orm.thumb_bucket = entity.thumb_bucket
+        orm.thumb_key = entity.thumb_key
         orm.updated_at = entity.updated_at
         await self._session.flush()
         return entity

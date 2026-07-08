@@ -10,10 +10,10 @@ control plane, a multi-tenant schema, and a config-driven `PipelineConfig` —
 plus **one thin vertical slice** wired end-to-end through it:
 
 ```
-MovieAdded → LibraryScanner → Transcription → MovieAnalysis (LLM) → ClipDiscovery → clip.discovered ×N → VideoCutter ×N → clip.rendered ×N → Subtitle ×N → clip.subtitled ×N → Branding ×N → clip.branded
+MovieAdded → LibraryScanner → Transcription → MovieAnalysis (LLM) → ClipDiscovery → clip.discovered ×N → VideoCutter ×N → clip.rendered ×N → Subtitle ×N → clip.subtitled ×N → Branding ×N → clip.branded ×N → Metadata ×N → clip.ready
 ```
 
-Only 7 of the eventual ~18 workers exist — every external capability sits
+Only 8 of the eventual ~18 workers exist — every external capability sits
 behind a port (`core/ports/`), so the remaining workers and providers drop in
 against stable seams without touching this code. The same builder
 (`build_container`) wires the FastAPI app, every CLI process, and the tests —
@@ -105,6 +105,19 @@ that clip's branding task while leaving the workflow RUNNING and sibling clips
 branding normally. See [Failure semantics: DEAD-branding](#failure-semantics-dead-branding-increment-6)
 below.
 
+**Increment 7** makes every branded clip **publish-READY**: the `Metadata`
+worker asks the LLM for **SEO metadata in the movie's language** (title,
+description, hashtags — structured output, then deterministically normalized so
+a model can never violate the caps) and renders a **cover thumbnail**: ffmpeg
+picks a representative frame of the branded clip and burns the emoji-stripped,
+word-wrapped title in the TOP third (captions live in the bottom third, so they
+never collide). The thumbnail key derives from `branded_key`
+(`renders/{movie-folder}/{clip_id}.thumb.jpg`); metadata lands as clip columns
+(`seo_title`/`seo_description`/`hashtags`) for publishing to read. This is the
+FOURTH chained fan-out-join stage — pure YAML, the reducer is untouched.
+Terminal metadata failures follow the per-branch DEAD posture (sibling clips
+proceed; the LLM call is paid exactly once per attempt).
+
 ---
 
 ## Requirements
@@ -162,6 +175,7 @@ vpipe run-worker clip_discovery      # discovers clips per candidate span, emits
 vpipe run-worker video_cutter        # renders clip spans as vertical 9:16 videos, emits clip.rendered
 vpipe run-worker subtitle            # burns phrase-timed captions onto rendered clips, emits clip.subtitled
 vpipe run-worker branding            # overlays tenant logo watermark, emits clip.branded
+vpipe run-worker metadata            # SEO metadata (LLM) + cover thumbnail, emits clip.ready
 ```
 
 Finally, serve the API in another terminal:
@@ -239,6 +253,7 @@ vpipe run-worker clip_discovery
 vpipe run-worker video_cutter
 vpipe run-worker subtitle
 vpipe run-worker branding
+vpipe run-worker metadata
 uvicorn vpipe.interfaces.main:app
 ```
 
@@ -286,7 +301,8 @@ export VPIPE_LLM__MAX_OUTPUT_TOKENS=4096
 # dropped by validate_candidates). Verified sweet spot on the real video:
 export VPIPE_LLM__OPENAI_EXTRA_BODY='{"chat_template_kwargs": {"max_thinking_tokens": 2048}}'
 
-vpipe migrate && vpipe seed
+vpipe migrate && vpipe seed   # RE-RUN migrate after every code update:
+                              # a live local.db does not migrate itself
 
 # one-time per tenant: provision the branding logo (PNG) into tenant storage
 # (a dedicated upload-asset CLI ships with the channels increment; for now the
@@ -300,7 +316,8 @@ ls storage/local/media/t/<tenant_id>/renders/
 #   <title-slug>-<id8>/            one folder per source movie
 #     <clip>.mp4        clean 9:16 render      (increment 4)
 #     <clip>.sub.mp4    + burned captions      (increment 5)
-#     <clip>.branded.mp4  + logo watermark     (increment 6) <- the final artifact
+#     <clip>.branded.mp4  + logo watermark     (increment 6) <- the video to publish
+#     <clip>.thumb.jpg    cover: frame + title (increment 7)
 scripts/run-local.sh stop
 ```
 
@@ -480,7 +497,7 @@ clips' branding tasks.
 ## Tests
 
 ```bash
-# whole suite (349 passed, 10 skipped as of this increment — see below)
+# whole suite (397 passed, 12 skipped as of this increment — see below)
 .venv/bin/python -m pytest -q
 
 # by tier
@@ -506,7 +523,7 @@ OPENAI_API_KEY=sk-... VPIPE_OPENAI=1 .venv/bin/python -m pytest tests/integratio
 ```
 
 Running just `pytest -q` (no Docker, no `VPIPE_FFMPEG`/`VPIPE_OPENAI`) reports
-`349 passed, 10 skipped` — 4 skips are the Postgres/Redis/MinIO cases in
+`397 passed, 12 skipped` — 4 skips are the Postgres/Redis/MinIO cases in
 `tests/integration/test_docker_adapters.py` (`VPIPE_DOCKER=1` + compose stack
 up), and 6 are the ffmpeg/OpenAI-STT/OpenAI-LLM cases in
 `tests/integration/test_media_real.py` and `tests/integration/test_llm_real.py`
@@ -596,7 +613,8 @@ To verify the DoD locally in one shot:
 
 ```bash
 export APP_PROFILE=local
-vpipe migrate && vpipe seed
+vpipe migrate && vpipe seed   # RE-RUN migrate after every code update:
+                              # a live local.db does not migrate itself
 .venv/bin/python -m pytest -q && lint-imports
 ```
 
@@ -765,6 +783,30 @@ OpenAI-LLM gated tests — none run in the default `pytest -q`).
 Current state at the close of increment 6: **349 passed, 10 skipped** (4 are
 the docker-gated adapter tests, `VPIPE_DOCKER=1`; 6 are the ffmpeg/OpenAI-STT/
 OpenAI-LLM gated tests — none run in the default `pytest -q`).
+
+## Definition of done — increment 7, metadata + thumbnails (design spec §8)
+
+- [x] `VideoProcessor.make_thumbnail` (representative frame + drawtext title via
+      the proven `textfile=` cwd-relative mechanism); `ThumbStyle` beside
+      `RenderProfile`/`BrandProfile`; fake (content-derived `FAKE-THUMB` bytes) +
+      real FFmpeg adapter; gated multiline-unicode thumbnail test RUN
+      (`VPIPE_FFMPEG=1`).
+- [x] Pure `contexts/clips/metadata.py`: language-pinned HARD-RULES prompt,
+      deterministic `normalize_metadata` (title/description caps at word
+      boundaries, hashtag normalize/dedupe/cap, `#shorts` fallback), emoji-stripping
+      `wrap_title`.
+- [x] `ClipStatus.READY` + guard-first `mark_ready` + `ClipReady(movie_id)`;
+      `seo_title`/`seo_description`/`hashtags`/`thumb_*` columns; migration 0006;
+      drift-guard green.
+- [x] `Metadata` worker: idempotent BEFORE any resolve (LLM never re-paid),
+      thumb key derived from `branded_key` (grouped folder), terminal/retryable
+      semantics; metadata stage config-only (`core/pipeline.py` byte-unchanged).
+- [x] E2E: READY terminal, persisted normalized metadata, thumbnails
+      exactly-once under crash injection, per-branch metadata-DEAD isolation.
+
+Current state at the close of increment 7: **397 passed, 12 skipped** (4 are
+the docker-gated adapter tests; 8 are the ffmpeg/whisper/OpenAI gated tests —
+none run in the default `pytest -q`).
 
 ---
 

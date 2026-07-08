@@ -44,6 +44,25 @@ class BrandProfile:
     opacity: float = 0.7
 
 
+@dataclass(frozen=True, slots=True)
+class ThumbStyle:
+    """Fixed cover-title baseline (sits beside RenderProfile/BrandProfile: these
+    are the mechanical filter knobs the adapter consumes; the TEXT itself is
+    domain-produced and travels via a text file, never the filter string).
+    Becomes per-channel config in a later increment."""
+
+    font_file: str = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+    font_size: int = 88  # on the 1080x1920 canvas
+    font_colour: str = "white"
+    border_colour: str = "black"
+    border_w: int = 6
+    # Title sits in the TOP third: burned captions live in the bottom third,
+    # so the two can never collide (verified empirically at design time).
+    margin_top: int = 160
+    max_line_chars: int = 20  # wrap budget per line (domain wraps, port burns)
+    max_lines: int = 3
+
+
 class VideoProcessor(ABC):
     """Extracts information and audio from a media file on the local filesystem."""
 
@@ -64,6 +83,13 @@ class VideoProcessor(ABC):
     @abstractmethod
     async def burn_subtitles(self, src: Path, dst: Path, *, subtitles: Path) -> None:
         """Re-encode ``src`` with the ASS file at ``subtitles`` burned in, writing ``dst``."""
+
+    @abstractmethod
+    async def make_thumbnail(
+        self, src: Path, dst: Path, *, title_text: Path, style: ThumbStyle
+    ) -> None:
+        """Pick a representative frame of ``src`` and burn the pre-wrapped title
+        from the text file at ``title_text`` over it, writing a JPEG to ``dst``."""
 
     @abstractmethod
     async def overlay_logo(

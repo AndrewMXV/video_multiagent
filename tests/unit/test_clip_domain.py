@@ -215,3 +215,51 @@ def test_mark_branded_rejects_empty_ref_without_transitioning() -> None:
         clip.mark_branded(bucket="", key="renders/x.branded.mp4")
     assert clip.status is ClipStatus.SUBTITLED and clip.branded_key is None
     assert clip.pull_events() == []
+
+
+def _branded_clip_for_ready():
+    clip = _discovered_clip()
+    clip.mark_rendered(bucket="media", key="renders/m-1/x.mp4")
+    clip.mark_subtitled(bucket="media", key="renders/m-1/x.sub.mp4")
+    clip.mark_branded(bucket="media", key="renders/m-1/x.branded.mp4")
+    clip.pull_events()
+    return clip
+
+
+def test_mark_ready_transitions_and_records_event() -> None:
+    clip = _branded_clip_for_ready()
+    clip.mark_ready(
+        title="T", description="D", hashtags=["#a"],
+        thumb_bucket="media", thumb_key="renders/m-1/x.thumb.jpg",
+    )
+    assert clip.status is ClipStatus.READY
+    assert clip.seo_title == "T" and clip.seo_description == "D"
+    assert clip.hashtags == ["#a"]
+    assert clip.thumb_key == "renders/m-1/x.thumb.jpg"
+    ((ev, _meta),) = clip.pull_events()
+    assert ev.event_type == "clip.ready"
+    assert ev.movie_id == clip.movie_id and ev.key.endswith(".thumb.jpg")
+
+
+def test_mark_ready_requires_branded() -> None:
+    clip = _discovered_clip()
+    with pytest.raises(InvalidStateTransition):
+        clip.mark_ready(title="T", description="D", hashtags=["#a"],
+                        thumb_bucket="media", thumb_key="k.jpg")
+    ready = _branded_clip_for_ready()
+    ready.mark_ready(title="T", description="D", hashtags=["#a"],
+                     thumb_bucket="media", thumb_key="k.jpg")
+    with pytest.raises(InvalidStateTransition):
+        ready.mark_ready(title="T", description="D", hashtags=["#a"],
+                         thumb_bucket="media", thumb_key="k.jpg")
+
+
+def test_mark_ready_guard_first_rejects_empty_title_and_thumb() -> None:
+    clip = _branded_clip_for_ready()
+    with pytest.raises(InvariantViolation):
+        clip.mark_ready(title="  ", description="D", hashtags=["#a"],
+                        thumb_bucket="media", thumb_key="k.jpg")
+    with pytest.raises(InvariantViolation):
+        clip.mark_ready(title="T", description="D", hashtags=["#a"],
+                        thumb_bucket="", thumb_key="k.jpg")
+    assert clip.status is ClipStatus.BRANDED and clip.seo_title is None

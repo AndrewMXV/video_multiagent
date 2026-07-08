@@ -8,7 +8,13 @@ from typing import ClassVar
 from pydantic import BaseModel
 
 from vpipe.core.ports.plugins import PluginFactory, ProviderKind
-from vpipe.core.ports.video import BrandProfile, MediaInfo, RenderProfile, VideoProcessor
+from vpipe.core.ports.video import (
+    BrandProfile,
+    MediaInfo,
+    RenderProfile,
+    ThumbStyle,
+    VideoProcessor,
+)
 
 _STUB_DURATION = 90.0
 _FAKE_AUDIO = b"FAKE-AUDIO-BYTES"
@@ -43,6 +49,15 @@ class FakeVideoProcessor(VideoProcessor):
         src_bytes = src.read_bytes()  # noqa: ASYNC240
         digest = hashlib.sha1(logo_bytes).hexdigest()[:8].encode()
         dst.write_bytes(b"FAKE-BRAND-" + digest + b"-" + src_bytes[:16])  # noqa: ASYNC240
+
+
+    async def make_thumbnail(
+        self, src: Path, dst: Path, *, title_text: Path, style: ThumbStyle
+    ) -> None:  # noqa: ARG002 - deterministic stub
+        title_bytes = title_text.read_bytes()  # noqa: ASYNC240
+        src_bytes = src.read_bytes()  # noqa: ASYNC240
+        digest = hashlib.sha1(title_bytes).hexdigest()[:8].encode()
+        dst.write_bytes(b"FAKE-THUMB-" + digest + b"-" + src_bytes[:16])  # noqa: ASYNC240
 
 
 class FakeVideoFactory(PluginFactory):

@@ -165,7 +165,8 @@ class SliceEnv:
 
         Walks the local-FS storage root directly (the StorageProvider port has no
         list capability) at ``<root>/media/t/<tenant>/renders/<movie-folder>/*.mp4``
-        (renders are grouped per movie: ``{title-slug}-{movie_id[:8]}/``) and returns
+        (renders are grouped per movie: ``{title-slug}-{movie_id[:8]}/``); returns .mp4
+        AND .thumb.jpg names —
         filenames with suffixes ``.mp4`` (render), ``.sub.mp4`` (subtitled), and
         ``.branded.mp4`` (branded). Callers must filter by suffix for their use case.
         """
@@ -177,7 +178,9 @@ class SliceEnv:
         )
         if not renders.is_dir():
             return []
-        return sorted(p.name for p in renders.rglob("*.mp4"))
+        return sorted(
+            p.name for pat in ("*.mp4", "*.jpg") for p in renders.rglob(pat)
+        )
 
     def render_prefix(self, movie) -> str:
         """The grouped-render key prefix for ``movie``: renders/{slug}-{id8}."""
