@@ -1,0 +1,51 @@
+"""Unit tests for the YouTube adapter's error classification (no network)."""
+from __future__ import annotations
+
+import pytest
+
+from vpipe.core.errors import InvariantViolation, RetryableError
+from vpipe.plugins.publisher_youtube import YouTubePublisher, YouTubePublisherConfig
+
+
+def _map(exc: Exception) -> Exception:
+    return YouTubePublisher(YouTubePublisherConfig())._map_error(exc, "upload")
+
+
+def test_dns_failure_is_retryable() -> None:
+    """Real-run regression: httplib2.ServerNotFoundError('Unable to find the
+    server at youtube.googleapis.com') is a transient network blip, not a
+    terminal API failure — it must retry, not DLQ."""
+    exc = Exception("Unable to find the server at youtube.googleapis.com")
+    assert isinstance(_map(exc), RetryableError)
+
+
+@pytest.mark.parametrize("msg", [
+    "Name or service not known",
+    "getaddrinfo failed",
+    "Temporary failure in name resolution",
+    "[Errno 104] Connection reset by peer",
+])
+def test_network_flavoured_messages_are_retryable(msg: str) -> None:
+    assert isinstance(_map(Exception(msg)), RetryableError)
+
+
+def test_quota_reason_is_terminal() -> None:
+    class _QuotaErr(Exception):
+        error_details = [{"reason": "quotaExceeded"}]
+
+    mapped = _map(_QuotaErr("quota"))
+    assert isinstance(mapped, InvariantViolation) and "quota" in str(mapped)
+
+
+def test_5xx_is_retryable() -> None:
+    class _Resp:
+        status = 503
+
+    class _ServerErr(Exception):
+        resp = _Resp()
+
+    assert isinstance(_map(_ServerErr("backend error")), RetryableError)
+
+
+def test_unknown_is_terminal() -> None:
+    assert isinstance(_map(Exception("invalid videoDefinition")), InvariantViolation)

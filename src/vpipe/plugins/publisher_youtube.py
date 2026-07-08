@@ -30,6 +30,19 @@ _logger = get_logger(__name__)
 _SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
 _QUOTA_REASONS = {"quotaExceeded", "dailyLimitExceeded", "uploadLimitExceeded"}
 _THUMB_REFUSAL_MARKERS = ("verified", "thumbnail")  # unverified-account refusal
+# Message fragments that mean "the NETWORK hiccuped", regardless of exception
+# type (httplib2 raises plain ServerNotFoundError for DNS blips — a real-run
+# lesson: it must RETRY, never DLQ).
+_NETWORK_MARKERS = (
+    "unable to find the server",
+    "name or service not known",
+    "temporary failure in name resolution",
+    "getaddrinfo",
+    "connection reset",
+    "connection refused",
+    "connection aborted",
+    "timed out",
+)
 
 
 class YouTubePublisherConfig(BaseModel):
@@ -153,7 +166,10 @@ class YouTubePublisher(Publisher):
             )
         if status is not None and int(status) >= 500:
             return RetryableError(f"youtube {op}: transient {status}: {exc}")
-        if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
+        message = str(exc).lower()
+        if isinstance(exc, (ConnectionError, TimeoutError, OSError)) or any(
+            marker in message for marker in _NETWORK_MARKERS
+        ):
             return RetryableError(f"youtube {op}: network failure: {exc}")
         if status in (401,) or "invalid_grant" in str(exc):
             return InvariantViolation(
