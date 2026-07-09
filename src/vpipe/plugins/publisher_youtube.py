@@ -29,7 +29,17 @@ _logger = get_logger(__name__)
 
 _SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
 _QUOTA_REASONS = {"quotaExceeded", "dailyLimitExceeded", "uploadLimitExceeded"}
-_THUMB_REFUSAL_MARKERS = ("verified", "thumbnail")  # unverified-account refusal
+# Unverified-account thumbnail refusal: ANY of these fragments marks the error
+# as a benign platform refusal (return False), not a failure. Real-run lesson:
+# Google's actual message is "The authenticated user doesn't have permissions
+# to upload and set custom video thumbnails." — the old all-of ("verified" AND
+# "thumbnail") never matched it, so the task DLQ'd AFTER a successful upload.
+_THUMB_REFUSAL_MARKERS = (
+    "verified",
+    "doesn't have permission",
+    "does not have permission",
+    "forbidden",
+)
 # Message fragments that mean "the NETWORK hiccuped", regardless of exception
 # type (httplib2 raises plain ServerNotFoundError for DNS blips — a real-run
 # lesson: it must RETRY, never DLQ).
@@ -151,7 +161,7 @@ class YouTubePublisher(Publisher):
             await asyncio.to_thread(_set)
         except Exception as exc:
             message = str(exc).lower()
-            if all(marker in message for marker in _THUMB_REFUSAL_MARKERS):
+            if any(marker in message for marker in _THUMB_REFUSAL_MARKERS):
                 # Unverified account: benign platform refusal, not a failure.
                 return False
             raise self._map_error(exc, "thumbnail") from exc

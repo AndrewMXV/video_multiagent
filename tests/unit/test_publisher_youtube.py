@@ -49,3 +49,20 @@ def test_5xx_is_retryable() -> None:
 
 def test_unknown_is_terminal() -> None:
     assert isinstance(_map(Exception("invalid videoDefinition")), InvariantViolation)
+
+
+@pytest.mark.parametrize("msg", [
+    # the EXACT wording Google returned in the real-run incident
+    "The authenticated user doesn't have permissions to upload and set "
+    "custom video thumbnails.",
+    "The account must be verified to use custom thumbnails",
+    "Forbidden",
+])
+def test_thumbnail_refusal_markers_match_real_google_wording(msg: str) -> None:
+    """Real-run incident: the old all-of markers ('verified' AND 'thumbnail')
+    missed Google's actual permissions message — the task DLQ'd AFTER a
+    successful upload and a replay would have re-uploaded a duplicate."""
+    from vpipe.plugins.publisher_youtube import _THUMB_REFUSAL_MARKERS
+
+    lowered = msg.lower()
+    assert any(marker in lowered for marker in _THUMB_REFUSAL_MARKERS)

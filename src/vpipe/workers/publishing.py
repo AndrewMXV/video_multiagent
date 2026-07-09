@@ -90,21 +90,37 @@ class Publishing(Worker):
                 language=movie.language,
             )
 
+            # POST-UPLOAD INVARIANT: the upload above spent real quota and the
+            # video EXISTS on the platform — from here on, NOTHING cosmetic may
+            # fail the task (a retry/DLQ here re-uploads a duplicate). Real-run
+            # incident: an unmatched thumbnail refusal DLQ'd the task after two
+            # successful uploads. Thumbnail errors of ANY kind are warnings.
             if clip.thumb_key:
-                thumb = Path(td) / "thumb.jpg"
-                await _download(
-                    storage,
-                    ObjectRef(bucket=clip.thumb_bucket or _MEDIA_BUCKET, key=clip.thumb_key),
-                    thumb,
-                )
-                accepted = await publisher.set_thumbnail(result.video_id, thumb)
-                if not accepted:
+                try:
+                    thumb = Path(td) / "thumb.jpg"
+                    await _download(
+                        storage,
+                        ObjectRef(
+                            bucket=clip.thumb_bucket or _MEDIA_BUCKET, key=clip.thumb_key
+                        ),
+                        thumb,
+                    )
+                    accepted = await publisher.set_thumbnail(result.video_id, thumb)
+                except Exception as exc:  # noqa: BLE001 - see post-upload invariant
                     ctx.logger.warning(
-                        "publishing.thumbnail_refused",
+                        "publishing.thumbnail_failed",
                         clip_id=str(clip_id),
                         video_id=result.video_id,
-                        hint="YouTube requires a verified account for custom thumbnails",
+                        error=str(exc),
                     )
+                else:
+                    if not accepted:
+                        ctx.logger.warning(
+                            "publishing.thumbnail_refused",
+                            clip_id=str(clip_id),
+                            video_id=result.video_id,
+                            hint="YouTube requires a verified account for custom thumbnails",
+                        )
 
         clip.mark_published(platform=_PLATFORM, video_id=result.video_id, url=result.url)
         await ctx.uow.clips.update(clip)

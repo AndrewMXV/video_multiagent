@@ -224,6 +224,33 @@ async def test_publishing_thumbnail_refusal_still_publishes() -> None:
     assert publisher.thumbnails                       # it was attempted
 
 
+class _ThumbnailExplodingPublisher(FakePublisher):
+    """Upload succeeds; set_thumbnail raises like the real-run incident did."""
+
+    async def set_thumbnail(self, video_id, thumbnail):  # noqa: ARG002
+        raise InvariantViolation(
+            "youtube thumbnail: The authenticated user doesn't have permissions "
+            "to upload and set custom video thumbnails."
+        )
+
+
+async def test_publishing_thumbnail_error_after_upload_still_publishes() -> None:
+    """Real-run incident regression: the upload SUCCEEDED (quota spent, video
+    live) and then thumbnails.set raised a terminal error — the task DLQ'd and
+    a replay would have uploaded a DUPLICATE. Post-upload, ANY thumbnail error
+    must degrade to a warning: the clip still reaches PUBLISHED with history."""
+    movie = _movie(TenantId(str(uuid4())))
+    clip = _approved_clip(movie)
+    publisher = _ThumbnailExplodingPublisher(FakePublisherConfig())
+    ctx = _ctx(clip, movie, publisher=publisher, storage=_storage_for(clip))
+
+    await Publishing().handle(_task_for(clip), ctx)
+
+    assert clip.status is ClipStatus.PUBLISHED
+    (pub,) = ctx.uow.publications.records            # history still recorded
+    assert pub["external_id"] == clip.published_video_id
+
+
 async def test_publishing_quota_error_is_terminal_nothing_recorded() -> None:
     movie = _movie(TenantId(str(uuid4())))
     clip = _approved_clip(movie)
