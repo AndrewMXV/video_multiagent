@@ -121,18 +121,30 @@ def detect_sponsor_spans(
     return merged
 
 
+_SENTENCE_END = (".", "!", "?", "…")
+
+
+def _ends_sentence(text: str) -> bool:
+    return text.rstrip().endswith(_SENTENCE_END)
+
+
 def coalesce_segments(
     segments: Sequence[TranscriptSegment], *, min_block_s: float
 ) -> list[TranscriptSegment]:
-    """Merge consecutive STT segments into blocks of at least ``min_block_s``.
+    """Merge consecutive STT segments into sentence-aligned blocks.
 
     Real-run finding: models (reasoning or not) anchor candidate spans to
     INDIVIDUAL transcript lines — and raw whisper segments are 2-6s, so every
     candidate died at the ``min_clip_s`` rule. Feeding the prompt pre-merged
     blocks makes "point at block boundaries" produce a VALID span,
-    deterministically, for every model tested. Block boundaries stay real
-    timestamps (starts/ends of actual segments); the trailing remainder may be
-    shorter than ``min_block_s``.
+    deterministically, for every model tested.
+
+    A block closes at the first segment PAST ``min_block_s`` whose text ends a
+    sentence (user-visible regression: phrase-boundary blocks made published
+    clips end mid-sentence). Whisper occasionally yields no punctuation, so a
+    block is force-closed at 2x ``min_block_s`` (real transcript: 95% of
+    segments are sentence-final, worst punctuation-less stretch 11.1s). Block
+    boundaries stay real timestamps; the trailing remainder may be shorter.
     """
     blocks: list[TranscriptSegment] = []
     cur_start: float | None = None
@@ -144,7 +156,8 @@ def coalesce_segments(
         else:
             cur_end = s.end
             cur_text.append(s.text)
-        if cur_end - cur_start >= min_block_s:
+        span = cur_end - cur_start
+        if (span >= min_block_s and _ends_sentence(s.text)) or span >= 2 * min_block_s:
             blocks.append(
                 TranscriptSegment(start=cur_start, end=cur_end, text=" ".join(cur_text))
             )
@@ -165,7 +178,8 @@ def build_discovery_prompt(
         f"HARD RULES: each span MUST be {rules.min_clip_s:.0f}-{rules.max_clip_s:.0f} "
         "seconds long — a span shorter than "
         f"{rules.min_clip_s:.0f}s is INVALID and will be discarded; "
-        f"return at most {rules.max_clips} candidates; spans must not overlap; "
+        f"return 4-{rules.max_clips} candidates (fewer ONLY if the video is too "
+        "short to support them); spans must not overlap; "
         f"spans must lie within [0, {duration:.1f}] seconds; viral_score is in [0, 1]; "
         "reason is one short line.\n"
         "NEVER select sponsor or ad content: blocks that promote a brand, product "
@@ -176,12 +190,15 @@ def build_discovery_prompt(
         "transcript (empty list if none), THEN pick candidates that never "
         "overlap them.\n"
         f"The transcript below is grouped into blocks of ~{_BLOCK_S:.0f}-"
-        f"{_BLOCK_S + 8:.0f}s. A candidate span is NEVER a single block: it joins "
-        "2-4 CONSECUTIVE blocks (blocks are short, so one block alone is ALWAYS "
-        f"below the {rules.min_clip_s:.0f}s minimum — single-block candidates are "
-        "INVALID). Aim for 30-55s. The span tells ONE complete story: it STARTS "
-        "where the idea or hook begins (never mid-thought) and ENDS only after "
-        "the payoff/punchline lands — use the block boundaries for start/end."
+        f"{_BLOCK_S * 2:.0f}s ending on sentence boundaries. A candidate span is "
+        "NEVER a single block: it joins 2-4 CONSECUTIVE blocks (blocks are "
+        f"short, so one block alone is ALWAYS below the {rules.min_clip_s:.0f}s "
+        "minimum — single-block candidates are INVALID). Aim for 30-55s. The "
+        "span tells ONE complete story: it STARTS where the idea or hook begins "
+        "(never mid-thought) and ENDS only after the payoff/punchline lands — "
+        "use the block boundaries for start/end and NEVER end a span "
+        "mid-sentence: if the payoff does not fit within the maximum, end at "
+        "the previous block boundary instead."
     )
     blocks = coalesce_segments(segments, min_block_s=_BLOCK_S)
     lines = "\n".join(f"[{s.start:.1f}-{s.end:.1f}] {s.text}" for s in blocks)
@@ -220,7 +237,7 @@ def validate_candidates(
     selection: ClipSelection, *, segments: Sequence[TranscriptSegment],
     movie_duration: float, rules: ClipRules,
 ) -> list[CandidateSpan]:
-    """Deterministic ad-drop -> clamp -> trim/drop -> rank -> de-overlap -> cap -> excerpt."""
+    """Deterministic ad-drop -> chain-rescue -> trim/drop -> rank -> de-overlap -> cap."""
     # Ad exclusion is deterministic: the UNION of spans the model declared
     # (SPONSOR-FIRST schema — often left empty) and our own CTA-anchor
     # detection over the raw segments. Any candidate overlapping either is
@@ -231,7 +248,9 @@ def validate_candidates(
         for s in selection.sponsor_spans
         if math.isfinite(s.start) and math.isfinite(s.end) and s.end > s.start
     ] + detect_sponsor_spans(segments)
-    cleaned: list[tuple[float, float, float, str]] = []
+
+    # Pass 1: sanity + clamp + ad-drop (BEFORE chaining, so ads break chains).
+    sane: list[tuple[float, float, float, str]] = []
     for c in selection.candidates:
         if not (math.isfinite(c.start) and math.isfinite(c.end) and math.isfinite(c.viral_score)):
             continue
@@ -241,17 +260,52 @@ def validate_candidates(
             continue
         if any(start < ad_end and end > ad_start for ad_start, ad_end in ad_spans):
             continue                                 # touches declared ad content -> DROP
+        sane.append((start, end, min(1.0, max(0.0, c.viral_score)), c.emotion))
+
+    # Chain-rescue: live-probe finding — the no-think model nondeterministically
+    # returns a WALLPAPER of single 12-16s blocks, every one below min_clip_s,
+    # and whole discoveries died with 0 valid spans. Contiguous too-short
+    # candidates are one story selected in pieces: merge each chain (NOT
+    # padding — every second was model-selected). Valid-length candidates are
+    # never absorbed; an isolated short one still drops at the min rule below.
+    shorts = sorted(
+        (t for t in sane if t[1] - t[0] < rules.min_clip_s), key=lambda t: t[0]
+    )
+    spans = [t for t in sane if t[1] - t[0] >= rules.min_clip_s]
+    chain: list[tuple[float, float, float, str]] = []
+    for t in [*shorts, None]:
+        if chain and (t is None or t[0] - chain[-1][1] > 0.5):
+            best = max(chain, key=lambda x: x[2])
+            spans.append((chain[0][0], chain[-1][1], best[2], best[3]))
+            chain = []
+        if t is not None:
+            chain.append(t)
+
+    cleaned: list[tuple[float, float, float, str]] = []
+    for start, end, score, emotion in spans:
         if end - start > rules.max_clip_s:
-            end = start + rules.max_clip_s          # trim: keep the hook at the start
+            # Trim keeps the hook at the start, but the cut must land on a
+            # SENTENCE end, not at raw start+max (user-visible regression: the
+            # model proposes over-long spans and a hard trim chopped published
+            # clips mid-phrase at exactly 60.0s). Fallbacks: any segment end
+            # within the limit, then the hard cut when no segments cover it.
+            limit = start + rules.max_clip_s
+            covered = [s.end for s in segments if start < s.end <= limit]
+            sentence_ends = [
+                s.end for s in segments
+                if start < s.end <= limit and _ends_sentence(s.text)
+            ]
+            end = max(sentence_ends) if sentence_ends else (
+                max(covered) if covered else limit
+            )
         if end - start < rules.min_clip_s:
             continue                                 # DROP: never pad with unselected content
-        score = min(1.0, max(0.0, c.viral_score))
         # Round AFTER clamping can lift end back above movie_duration by up to
         # 0.5ms (e.g. 582.366621 -> 582.367), tripping the strict downstream
         # guard (clips-side: span.end > movie.duration). Re-clamp post-round so
         # the post-condition end <= movie_duration survives the cosmetic round.
         cleaned.append(
-            (round(start, 3), min(round(end, 3), movie_duration), score, c.emotion)
+            (round(start, 3), min(round(end, 3), movie_duration), score, emotion)
         )
 
     cleaned.sort(key=lambda t: (-t[2], t[0], t[1]))  # total deterministic order

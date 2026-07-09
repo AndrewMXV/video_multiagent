@@ -33,6 +33,10 @@ from vpipe.core.ports.stt import Transcript
 from vpipe.core.ports.task_queue import LeasedTask
 from vpipe.core.worker import Worker, WorkerContext, WorkerResult
 
+# Bounded re-rolls within ONE task attempt when a roll validates to zero spans
+# (live NIM nondeterminism); every roll is a paid LLM call, so keep it small.
+_MAX_LLM_ROLLS = 3
+
 
 class MovieAnalysis(Worker):
     """Reload the movie, ask the LLM for clip candidates, and mark it analyzed."""
@@ -76,20 +80,34 @@ class MovieAnalysis(Worker):
         guard_prompt_size(messages, max_input_tokens=self._max_input_tokens)
 
         llm: LlmProvider = ctx.resolver.resolve(ProviderKind.LLM)
-        result = await llm.complete_structured(messages, schema=ClipSelection)
-        ctx.logger.info(
-            "movie_analysis.llm_usage",
-            provider=result.model, model=result.model,
-            input_tokens=result.usage.input_tokens, output_tokens=result.usage.output_tokens,
-        )
-
-        spans = validate_candidates(
-            result.output, segments=transcript.segments,
-            movie_duration=movie.duration, rules=self._rules,
-        )
-        dropped = len(result.output.candidates) - len(spans)
-        if dropped:
-            ctx.logger.info("movie_analysis.candidates_dropped", count=dropped)
+        # Live-probe finding: the no-think model NONDETERMINISTICALLY collapses
+        # to a single (or unusable) candidate on some rolls — 2/3 identical
+        # requests yielded spans, 1/3 yielded none. A zero-valid roll is a
+        # sampling artifact, not a property of the movie, so re-roll a bounded
+        # number of times INSIDE the attempt before going terminal (with the
+        # deterministic fake every roll is identical, so CI still sees the
+        # zero-span DLQ path unchanged).
+        for roll in range(_MAX_LLM_ROLLS):
+            result = await llm.complete_structured(messages, schema=ClipSelection)
+            ctx.logger.info(
+                "movie_analysis.llm_usage",
+                provider=result.model, model=result.model,
+                input_tokens=result.usage.input_tokens,
+                output_tokens=result.usage.output_tokens,
+            )
+            spans = validate_candidates(
+                result.output, segments=transcript.segments,
+                movie_duration=movie.duration, rules=self._rules,
+            )
+            dropped = len(result.output.candidates) - len(spans)
+            if dropped:
+                ctx.logger.info("movie_analysis.candidates_dropped", count=dropped)
+            if spans:
+                break
+            ctx.logger.warning(
+                "movie_analysis.zero_valid_spans",
+                movie_id=str(movie_id), roll=roll + 1, max_rolls=_MAX_LLM_ROLLS,
+            )
         if not spans:
             raise InvariantViolation("movie_analysis: no valid candidate spans")
 

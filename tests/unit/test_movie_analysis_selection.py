@@ -20,11 +20,13 @@ from vpipe.core.ports.llm import LlmMessage
 from vpipe.core.ports.stt import TranscriptSegment
 
 _RULES = ClipRules()   # 25/60/8
+# Punctuated like real whisper output (95% of real segments end a sentence):
+# sentence-final ends are what block boundaries and trim-snapping anchor to.
+_WORDS = ("alpha", "bravo", "charlie", "delta", "echo",
+          "foxtrot", "golf", "hotel", "india", "juliet")
 _SEGS = [
-    TranscriptSegment(start=0.0, end=10.0, text="alpha"),
-    TranscriptSegment(start=10.0, end=20.0, text="bravo"),
-    TranscriptSegment(start=20.0, end=30.0, text="charlie"),
-    TranscriptSegment(start=30.0, end=40.0, text="delta"),
+    TranscriptSegment(start=i * 10.0, end=(i + 1) * 10.0, text=f"{w}.")
+    for i, w in enumerate(_WORDS)
 ]
 
 
@@ -45,7 +47,7 @@ def _run(sel: ClipSelection, duration: float = 100.0, rules: ClipRules = _RULES)
 def test_in_bounds_passthrough_with_derived_excerpt() -> None:
     [span] = _run(_sel(_cand(0.0, 26.0, 0.9)))
     assert (span.start, span.end, span.viral_score) == (0.0, 26.0, 0.9)
-    assert span.excerpt == "alpha bravo charlie"   # [0,26) overlaps segs 1-3, not 4
+    assert span.excerpt == "alpha. bravo. charlie."  # [0,26) overlaps segs 1-3, not 4
 
 
 def test_clamps_then_drops_and_trims() -> None:
@@ -53,11 +55,89 @@ def test_clamps_then_drops_and_trims() -> None:
     # 10s after end-clamp -> too short -> drop
     assert _run(_sel(_cand(90.0, 130.0)), duration=100.0) == []
     long = _run(_sel(_cand(0.0, 90.0)))[0]
-    assert long.end == 60.0                                    # trimmed to start+max, hook kept
+    assert long.end == 60.0             # trimmed to start+max, which IS a sentence end here
     assert _run(_sel(_cand(50.0, 40.0))) == []                 # inverted -> drop
     assert _run(_sel(_cand(0.0, 20.0))) == []                  # too short -> DROP, never padded
     nan_cand = ClipCandidate(start=math.nan, end=30.0, viral_score=0.5, emotion="joy", reason="r")
     assert _run(_sel(nan_cand)) == []
+
+
+def test_trim_snaps_down_to_a_sentence_end() -> None:
+    """User-visible regression (published clips): the model proposed ~61-62s
+    spans and the hard start+max trim cut them MID-SENTENCE at exactly 60.0s
+    ('...but there's little things that are|'). An over-long span must end at
+    the last sentence-final segment end within the limit, never mid-phrase."""
+    # limit = 5 + 60 = 65 lands mid-segment [60,70); last sentence end <= 65 is 60.0
+    [span] = _run(_sel(_cand(5.0, 90.0, 0.9)))
+    assert span.end == 60.0
+
+
+def test_trim_falls_back_to_any_segment_end_without_punctuation() -> None:
+    segs = [TranscriptSegment(start=i * 10.0, end=(i + 1) * 10.0, text=f"w{i}")
+            for i in range(10)]  # no sentence-final punctuation anywhere
+    [span] = validate_candidates(
+        _sel(_cand(5.0, 90.0, 0.9)), segments=segs, movie_duration=100.0, rules=_RULES,
+    )
+    assert span.end == 60.0                            # last segment end <= 65
+
+
+def test_trim_hard_cuts_when_no_segments_cover_the_span() -> None:
+    [span] = validate_candidates(
+        _sel(_cand(5.0, 90.0, 0.9)), segments=[], movie_duration=100.0, rules=_RULES,
+    )
+    assert span.end == 65.0                            # old behavior preserved
+
+
+def test_coalesce_waits_for_a_sentence_end_past_the_minimum() -> None:
+    from vpipe.contexts.movies.analysis import coalesce_segments
+
+    segs = [
+        TranscriptSegment(start=0.0, end=4.0, text="he opens the"),
+        TranscriptSegment(start=4.0, end=8.0, text="door and sees"),
+        TranscriptSegment(start=8.0, end=12.0, text="the whole crowd"),   # >= min, no "."
+        TranscriptSegment(start=12.0, end=16.0, text="waiting inside."),  # sentence ends HERE
+        TranscriptSegment(start=16.0, end=30.0, text="Next story."),
+    ]
+    blocks = coalesce_segments(segs, min_block_s=12.0)
+    assert (blocks[0].start, blocks[0].end) == (0.0, 16.0)   # closed at the ".", not at 12s
+
+
+def test_contiguous_too_short_candidates_merge_into_one_span() -> None:
+    """Live-probe finding: the no-think model nondeterministically returns a
+    WALLPAPER of single 12-16s blocks — every one below min_clip_s, so whole
+    discoveries died with 0 valid spans. Contiguous too-short candidates are
+    the model selecting one story in pieces: merge each chain (this is NOT
+    padding — every second was model-selected)."""
+    spans = _run(_sel(
+        _cand(0.0, 13.0, 0.6), _cand(13.0, 26.0, 0.9), _cand(26.0, 39.0, 0.7),
+        _cand(60.0, 73.0, 0.8),                      # isolated chain, still too short
+    ))
+    assert [(s.start, s.end) for s in spans] == [(0.0, 39.0)]
+    assert spans[0].viral_score == 0.9               # chain takes its best member's score
+
+
+def test_merged_chain_still_respects_max_via_sentence_trim() -> None:
+    cands = [_cand(i * 13.0, (i + 1) * 13.0, 0.5 + i / 100) for i in range(7)]  # 0..91s
+    [span] = _run(_sel(*cands))
+    assert span.start == 0.0
+    assert span.end == 60.0                          # sentence-final end within start+60
+
+
+def test_valid_candidates_are_never_absorbed_by_the_rescue() -> None:
+    spans = _run(_sel(_cand(0.0, 30.0, 0.9), _cand(30.0, 43.0, 0.5)))
+    # the 13s tail is NOT merged into the valid neighbor and NOT kept alone
+    assert [(s.start, s.end) for s in spans] == [(0.0, 30.0)]
+
+
+def test_coalesce_caps_a_block_when_punctuation_never_comes() -> None:
+    from vpipe.contexts.movies.analysis import coalesce_segments
+
+    segs = [TranscriptSegment(start=i * 4.0, end=(i + 1) * 4.0, text=f"w{i}")
+            for i in range(10)]  # 40s, zero punctuation
+    blocks = coalesce_segments(segs, min_block_s=12.0)
+    # closes at the 2x cap instead of swallowing the whole transcript
+    assert blocks[0].end - blocks[0].start <= 24.0
+    assert blocks[-1].end == 40.0
 
 
 def test_score_clamped_both_directions() -> None:
@@ -97,12 +177,12 @@ def test_empty_selection_returns_empty() -> None:
 
 def test_prompt_renders_segments_and_rules() -> None:
     msgs = build_discovery_prompt(
-        title="T", language="en", duration=40.0, segments=_SEGS, rules=_RULES,
+        title="T", language="en", duration=100.0, segments=_SEGS, rules=_RULES,
     )
     assert msgs[0].role == "system" and "25" in msgs[0].content and "60" in msgs[0].content
-    # segments are fed as coalesced >=12s blocks (real timestamps, text joined)
-    assert "[0.0-20.0] alpha bravo" in msgs[1].content
-    assert "[20.0-40.0] charlie delta" in msgs[1].content
+    # segments are fed as coalesced >=12s sentence-aligned blocks
+    assert "[0.0-20.0] alpha. bravo." in msgs[1].content
+    assert "[20.0-40.0] charlie. delta." in msgs[1].content
 
 
 def test_estimate_tokens_is_chars_over_four() -> None:
@@ -163,6 +243,7 @@ def test_prompt_pins_min_duration_as_hard_rule() -> None:
     assert "2-4 CONSECUTIVE blocks" in system
     # story-shaped boundaries, not whisper-phrase boundaries
     assert "never mid-thought" in system and "payoff" in system
+    assert "mid-sentence" in system
 
 
 def test_prompt_excludes_sponsor_ad_content() -> None:
@@ -314,7 +395,7 @@ def test_prompt_feeds_coalesced_blocks_not_raw_segments() -> None:
     from vpipe.core.ports.stt import TranscriptSegment
 
     segs = [
-        TranscriptSegment(start=float(i * 4), end=float(i * 4 + 4), text=f"s{i}")
+        TranscriptSegment(start=float(i * 4), end=float(i * 4 + 4), text=f"s{i}.")
         for i in range(10)
     ]
     messages = build_discovery_prompt(

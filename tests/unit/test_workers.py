@@ -528,14 +528,45 @@ async def test_movie_analysis_retryable_and_output_errors_propagate() -> None:
 
 
 async def test_movie_analysis_all_invalid_candidates_is_terminal() -> None:
-    from vpipe.workers.movie_analysis import MovieAnalysis
+    from vpipe.workers.movie_analysis import _MAX_LLM_ROLLS, MovieAnalysis
 
     bad = ClipSelection(sponsor_spans=[], dominant_emotion="joy", candidates=[
         ClipCandidate(start=0.0, end=5.0, viral_score=0.9, emotion="joy", reason="too short"),
     ])
-    movie, ctx, _ = _transcribed_env(llm=_CountingLlm(selection=bad))
+    llm = _CountingLlm(selection=bad)
+    movie, ctx, _ = _transcribed_env(llm=llm)
     with pytest.raises(InvariantViolation, match="no valid candidate spans"):
         await MovieAnalysis().handle(_task_for(movie), ctx)
+    # every bounded re-roll was spent before going terminal
+    assert llm.calls == _MAX_LLM_ROLLS
+
+
+class _FlakyLlm:
+    """Returns zero-usable selections first, then a good one (live NIM mode)."""
+
+    def __init__(self, outputs: list[ClipSelection]) -> None:
+        self.calls = 0
+        self._outputs = outputs
+
+    async def complete_structured(self, messages, *, schema, **_kw):  # noqa: ARG002
+        out = self._outputs[self.calls]
+        self.calls += 1
+        return StructuredCompletion(output=out, usage=LlmUsage(), model="stub")
+
+
+async def test_movie_analysis_rerolls_a_zero_valid_response() -> None:
+    """Live-probe regression: identical requests nondeterministically return an
+    unusable selection ~1/3 of the time — one bad roll must not DLQ the movie."""
+    from vpipe.workers.movie_analysis import MovieAnalysis
+
+    empty = ClipSelection(sponsor_spans=[], dominant_emotion="joy", candidates=[])
+    llm = _FlakyLlm([empty, _selection_two_spans()])
+    movie, ctx, _ = _transcribed_env(llm=llm)
+
+    await MovieAnalysis().handle(_task_for(movie), ctx)
+
+    assert llm.calls == 2
+    assert movie.status is MovieStatus.ANALYZED
 
 
 async def test_movie_analysis_oversized_prompt_fails_before_llm() -> None:
