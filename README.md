@@ -364,6 +364,23 @@ scripts/run-local.sh stop
 > profile (Redis Streams) is the multi-process path. The separate
 > `run-relay`/`run-engine`/`run-worker` commands remain for that profile.
 
+> **Publishing real-run notes (learned 2026-07-08/09).**
+> *OAuth behind a corporate proxy:* `vpipe youtube-auth` runs the Desktop-app
+> loopback flow (`run_local_server`); httplib2 SILENTLY ignores env proxies
+> unless `pysocks` is installed — it ships in the `[youtube]` extra for that
+> reason. If you open the consent URL on ANOTHER device, the final
+> `http://localhost:<port>/?code=...` redirect can't reach the listener —
+> copy that redirect URL and `curl` it on THIS machine while `youtube-auth`
+> is still waiting; the token lands in `.secrets/youtube_token.json`.
+> A Testing-status OAuth app expires refresh tokens after ~7 days — add
+> yourself under *Test users*, or Publish the app for long-lived tokens.
+> *Post-upload invariant:* a successful upload spends ~1600 quota units
+> (~6 uploads/day at the default 10k) and the video EXISTS on the platform,
+> so the worker treats ANY `thumbnails.set` failure after it as a warning
+> (`publishing.thumbnail_failed`), never a task failure — a retry/DLQ there
+> would re-upload a duplicate. Custom thumbnails also require a
+> phone-verified account: the 403 refusal is expected until then.
+
 > **Why local whisper and not the NVIDIA omni model for STT?** Tested
 > empirically (2026-07-08) against `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning`
 > on `integrate.api.nvidia.com`: TEXT chat + structured output are solid (that
