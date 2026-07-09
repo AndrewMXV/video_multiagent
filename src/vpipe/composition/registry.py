@@ -23,6 +23,8 @@ from vpipe.persistence.task_store_postgres import PostgresTaskQueue
 from vpipe.persistence.workflow_store import StateMachineWorkflowEngine
 from vpipe.plugins.llm_fake import FakeLlmFactory
 from vpipe.plugins.llm_openai import OpenAiLlmFactory
+from vpipe.plugins.publisher_fake import FakePublisherFactory
+from vpipe.plugins.publisher_youtube import YouTubePublisherFactory
 from vpipe.plugins.storage_local_fs import LocalFsStorageFactory
 from vpipe.plugins.storage_minio import MinioStorageFactory
 from vpipe.plugins.stt_fake import FakeSttFactory
@@ -111,3 +113,5 @@ STT_FACTORIES: list[PluginFactory] = [
 # LLM factory table (T11): offline fake ships in every build; OpenAI is
 # gated behind config (empty api_key raises at resolve-time, not import-time).
 LLM_FACTORIES: list[PluginFactory] = [FakeLlmFactory(), OpenAiLlmFactory()]
+
+PUBLISHER_FACTORIES: list[PluginFactory] = [FakePublisherFactory(), YouTubePublisherFactory()]

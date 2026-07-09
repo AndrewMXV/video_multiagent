@@ -210,6 +210,94 @@ def run_all(poll: float = 1.0) -> None:
     asyncio.run(_run())
 
 
+@app.command()
+def publish(
+    limit: int = typer.Option(3, help="Max clips to enqueue (quota: ~6 uploads/day)."),
+    tenant: str | None = typer.Option(None, help="Tenant id (defaults to the default tenant)."),
+) -> None:
+    """Enqueue publishing tasks for the top-N APPROVED clips (by viral_score).
+
+    Idempotent: each clip's task carries idempotency_key ``publish:{clip_id}``,
+    so re-running the command never duplicates an upload. The stack
+    (``vpipe run-all`` / scripts/run-local.sh) must be running to process them.
+    """
+    configure_logging(json=False)
+
+    async def _run() -> None:
+        from sqlalchemy import select
+
+        from vpipe.contexts.clips.infrastructure import ClipORM
+        from vpipe.core.ports.task_queue import TaskSpec
+
+        settings = load_settings()
+        container, stack = await build_container(settings)
+        try:
+            tenant_ctx = await _resolve_ingest_tenant(container, tenant)
+            async with container.session_factory() as session:
+                rows = (
+                    await session.execute(
+                        select(ClipORM)
+                        .where(
+                            ClipORM.tenant_id == tenant_ctx.tenant_id,
+                            ClipORM.status == "approved",
+                        )
+                        .order_by(ClipORM.viral_score.desc())
+                        .limit(limit)
+                    )
+                ).scalars().all()
+            if not rows:
+                typer.echo("no APPROVED clips to publish")
+                return
+            for row in rows:
+                await container.queue.enqueue(
+                    TaskSpec(
+                        tenant_id=tenant_ctx.tenant_id,
+                        worker="publishing",
+                        entity_type="clip",
+                        entity_id=str(row.id),
+                        idempotency_key=f"publish:{row.id}",
+                    )
+                )
+                typer.echo(
+                    f"enqueued publish: [{row.start_time:.0f}-{row.end_time:.0f}] "
+                    f"score={row.viral_score} {row.seo_title!r}"
+                )
+            typer.echo(f"{len(rows)} clip(s) enqueued — keep the stack running")
+        finally:
+            await stack.aclose()
+
+    asyncio.run(_run())
+
+
+@app.command("youtube-auth")
+def youtube_auth() -> None:
+    """One-time OAuth consent flow; caches the token for the youtube publisher."""
+    configure_logging(json=False)
+    settings = load_settings()
+    secret = Path(settings.publisher.client_secret_path)
+    token = Path(settings.publisher.token_path)
+    if not secret.is_file():
+        raise typer.BadParameter(f"client secret not found at {secret}")
+    try:
+        from google_auth_oauthlib.flow import InstalledAppFlow
+    except ImportError as exc:
+        raise typer.BadParameter(
+            'google libraries missing — pip install -e ".[youtube]"'
+        ) from exc
+    flow = InstalledAppFlow.from_client_secrets_file(
+        str(secret), scopes=["https://www.googleapis.com/auth/youtube.upload"]
+    )
+    creds = flow.run_local_server(
+        port=0,
+        open_browser=True,
+        authorization_prompt_message="Open this URL to authorize:\n{url}",
+        success_message="Authorized — you can close this tab.",
+    )
+    token.parent.mkdir(parents=True, exist_ok=True)
+    token.write_text(creds.to_json(), encoding="utf-8")
+    typer.echo(f"token saved to {token} (scope: youtube.upload)")
+
+
 async def _file_chunks(path: Path) -> AsyncIterator[bytes]:
     """Yield ``path`` in fixed-size chunks so large media never loads fully."""
     with path.open("rb") as fh:

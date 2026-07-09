@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from vpipe.composition.registry import (
     EVENT_BUS_ADAPTERS,
     LLM_FACTORIES,
+    PUBLISHER_FACTORIES,
     STORAGE_FACTORIES,
     STT_FACTORIES,
     TASK_QUEUE_ADAPTERS,
@@ -145,6 +146,23 @@ def _stt_default(settings: Settings) -> tuple[str, BaseModel]:
     raise ProviderNotFound(f"stt provider {provider!r} is not available in this build")
 
 
+def _publisher_default(settings: Settings) -> tuple[str, BaseModel]:
+    """Build the ``(name, config)`` default for the PUBLISHING provider kind."""
+    provider = settings.publisher.provider
+    if provider == "fake":
+        from vpipe.plugins.publisher_fake import FakePublisherConfig
+
+        return provider, FakePublisherConfig()
+    if provider == "youtube":
+        from vpipe.plugins.publisher_youtube import YouTubePublisherConfig
+
+        return provider, YouTubePublisherConfig(
+            client_secret_path=settings.publisher.client_secret_path,
+            token_path=settings.publisher.token_path,
+        )
+    raise ProviderNotFound(f"publisher {provider!r} is not available in this build")
+
+
 def _llm_default(settings: Settings) -> tuple[str, BaseModel]:
     """Build the ``(name, config)`` default for the LLM provider kind.
 
@@ -197,7 +215,10 @@ async def build_container(settings: Settings) -> tuple[AppContainer, AsyncExitSt
     )(settings, session_factory, queue, clock)
 
     registry: PluginRegistry = InMemoryPluginRegistry()
-    for factory in (*STORAGE_FACTORIES, *VIDEO_FACTORIES, *STT_FACTORIES, *LLM_FACTORIES):
+    for factory in (
+        *STORAGE_FACTORIES, *VIDEO_FACTORIES, *STT_FACTORIES,
+        *LLM_FACTORIES, *PUBLISHER_FACTORIES,
+    ):
         registry.register(factory)
 
     storage_name, storage_config = _storage_default(settings)
@@ -210,6 +231,7 @@ async def build_container(settings: Settings) -> tuple[AppContainer, AsyncExitSt
         ProviderKind.VIDEO: _video_default(settings),
         ProviderKind.STT: _stt_default(settings),
         ProviderKind.LLM: _llm_default(settings),
+        ProviderKind.PUBLISHING: _publisher_default(settings),
     }
 
     def resolver_factory(tenant: TenantContext) -> ProviderResolver:
