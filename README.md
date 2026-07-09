@@ -340,6 +340,10 @@ vpipe migrate && vpipe seed   # RE-RUN migrate after every code update:
 # one-time per tenant: provision the branding logo (PNG) into tenant storage
 # (a dedicated upload-asset CLI ships with the channels increment; for now the
 #  documented manual step is a direct put into the local-FS storage root)
+# GOTCHA (real-run incident): a FRESH database seeds a NEW tenant id — the
+# logo lives under the OLD tenant's path, so branding silently copy-throughs
+# (one 'branding.logo_absent' warning per clip is the only signal) and every
+# published clip ships WITHOUT the watermark. Re-provision after any reseed.
 ffmpeg -i your_logo.jpg storage/local/media/t/<tenant_id>/assets/logo.png
 
 scripts/run-local.sh start             # ONE process: vpipe run-all (relay + engine + all 7 workers)

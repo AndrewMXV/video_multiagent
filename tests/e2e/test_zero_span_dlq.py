@@ -106,9 +106,13 @@ async def test_zero_candidate_spans_dead_letters_instead_of_deadlocking(
     assert task.last_error is not None
     assert "no valid candidate spans" in task.last_error
 
-    # The whole point: exactly ONE paid LLM call, never re-run for the same
-    # terminal failure.
-    assert len(calls) == 1, calls
+    # The whole point: ONE task attempt — the queue never redelivers the same
+    # terminal failure. The worker itself spends its bounded in-attempt
+    # re-rolls (live-NIM zero-valid rolls are sampling artifacts), so the call
+    # count equals _MAX_LLM_ROLLS, not the number of queue attempts.
+    from vpipe.workers.movie_analysis import _MAX_LLM_ROLLS
+
+    assert len(calls) == _MAX_LLM_ROLLS, calls
 
     # The movie never advanced past TRANSCRIBED (mark_analyzed was never called).
     movie = await env.get_movie(movie_id)
