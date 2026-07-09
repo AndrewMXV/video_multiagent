@@ -303,3 +303,30 @@ def test_qa_verdicts_are_guard_first() -> None:
     ready.mark_approved()
     with pytest.raises(InvalidStateTransition):
         ready.mark_rejected(reasons=["x"])  # terminal already
+
+
+def _approved_clip():
+    clip = _ready_clip()
+    clip.mark_approved()
+    clip.pull_events()
+    return clip
+
+
+def test_mark_published_transitions_and_records_event() -> None:
+    clip = _approved_clip()
+    clip.mark_published(platform="youtube", video_id="abc123def45", url="https://youtu.be/abc123def45")
+    assert clip.status is ClipStatus.PUBLISHED
+    assert clip.published_video_id == "abc123def45"
+    ((ev, _m),) = clip.pull_events()
+    assert ev.event_type == "clip.published"
+    assert ev.movie_id == clip.movie_id and ev.platform == "youtube"
+
+
+def test_mark_published_guard_first() -> None:
+    ready = _ready_clip()
+    with pytest.raises(InvalidStateTransition):
+        ready.mark_published(platform="youtube", video_id="x", url="u")  # not APPROVED
+    approved = _approved_clip()
+    with pytest.raises(InvariantViolation):
+        approved.mark_published(platform="youtube", video_id="", url="u")
+    assert approved.status is ClipStatus.APPROVED and approved.published_video_id is None

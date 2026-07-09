@@ -100,7 +100,7 @@ async def test_build_worker_registry_has_slice_workers(tmp_path) -> None:
             "clip_discovery",
             "video_cutter",
             "subtitle",
-            "branding", "metadata", "qa",
+            "branding", "metadata", "qa", "publishing",
         }
         for key, worker in workers.items():
             assert worker.task_type == key

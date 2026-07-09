@@ -84,3 +84,16 @@ class ClipChecked(DomainEvent):
     clip_id: UUID
     movie_id: UUID
     approved: bool
+
+
+@register
+class ClipPublished(DomainEvent):
+    """A clip was uploaded to an external platform."""
+
+    event_type: ClassVar[str] = "clip.published"
+
+    clip_id: UUID
+    movie_id: UUID
+    platform: str
+    video_id: str
+    url: str

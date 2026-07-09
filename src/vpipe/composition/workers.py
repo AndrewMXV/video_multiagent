@@ -24,6 +24,7 @@ from vpipe.workers.clip_discovery import ClipDiscovery
 from vpipe.workers.library_scanner import LibraryScanner
 from vpipe.workers.metadata import Metadata
 from vpipe.workers.movie_analysis import MovieAnalysis
+from vpipe.workers.publishing import Publishing
 from vpipe.workers.qa import Qa
 from vpipe.workers.subtitle import Subtitle
 from vpipe.workers.transcription import Transcription
@@ -54,6 +55,7 @@ def build_worker_registry(container: AppContainer) -> dict[str, Worker]:
         Branding(),
         Metadata(),
         Qa(),
+        Publishing(privacy_status=container.settings.publisher.privacy_status),
     ]
     return {worker.task_type: worker for worker in workers}
 

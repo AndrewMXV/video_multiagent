@@ -17,6 +17,7 @@ from vpipe.contexts.clips.integration import (
     ClipBranded,
     ClipChecked,
     ClipDiscovered,
+    ClipPublished,
     ClipReady,
     ClipRendered,
     ClipSubtitled,
@@ -93,6 +94,8 @@ class Clip(BaseModel):
     thumb_bucket: str | None = None
     thumb_key: str | None = None
     qa_reasons: list[str] = Field(default_factory=list)
+    published_video_id: str | None = None
+    published_url: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -259,6 +262,25 @@ class Clip(BaseModel):
         self.qa_reasons = list(reasons)
         self.updated_at = datetime.now(UTC)
         self._record(ClipChecked(clip_id=self.id, movie_id=self.movie_id, approved=False))
+
+    def mark_published(self, *, platform: str, video_id: str, url: str) -> None:
+        """Transition APPROVED → PUBLISHED, recording ``clip.published``."""
+        if not video_id or not url:
+            raise InvariantViolation("publish requires a non-empty video_id and url")
+        if self.status is not ClipStatus.APPROVED:
+            raise InvalidStateTransition(
+                f"clip {self.id}: cannot publish from {self.status.value!r}"
+            )
+        self.status = ClipStatus.PUBLISHED
+        self.published_video_id = video_id
+        self.published_url = url
+        self.updated_at = datetime.now(UTC)
+        self._record(
+            ClipPublished(
+                clip_id=self.id, movie_id=self.movie_id,
+                platform=platform, video_id=video_id, url=url,
+            )
+        )
 
     def pull_events(self) -> list[tuple[DomainEvent, EventMeta]]:
         """Return and clear the buffered domain events (drained exactly once)."""

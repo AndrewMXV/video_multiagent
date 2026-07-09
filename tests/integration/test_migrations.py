@@ -21,8 +21,9 @@ CORE_TABLES = {
     "processed_advances",
     "transcripts",
     "compliance_events",  # alive since inc 8 (QA audit trail)
+    "publications",  # alive since inc 9 (publish history)
 }
-STUB_TABLES = {"channels", "publications", "analytics"}
+STUB_TABLES = {"channels", "analytics"}
 
 
 def _alembic_config(async_url: str) -> Config:
@@ -111,6 +112,7 @@ def test_migration_columns_match_orm_metadata(tmp_path):
     import vpipe.contexts.movies.infrastructure  # noqa: F401
     import vpipe.contexts.clips.infrastructure  # noqa: F401
     import vpipe.contexts.compliance.infrastructure  # noqa: F401
+    import vpipe.contexts.publishing.infrastructure  # noqa: F401
     import vpipe.persistence.outbox  # noqa: F401
     import vpipe.persistence.task_store  # noqa: F401
     import vpipe.persistence.workflow_store  # noqa: F401

@@ -13,7 +13,7 @@ plus **one thin vertical slice** wired end-to-end through it:
 MovieAdded → LibraryScanner → Transcription → MovieAnalysis (LLM) → ClipDiscovery → clip.discovered ×N → VideoCutter ×N → clip.rendered ×N → Subtitle ×N → clip.subtitled ×N → Branding ×N → clip.branded ×N → Metadata ×N → clip.ready ×N → QA ×N → clip.checked
 ```
 
-Only 9 of the eventual ~18 workers exist — every external capability sits
+Only 10 of the eventual ~18 workers exist — every external capability sits
 behind a port (`core/ports/`), so the remaining workers and providers drop in
 against stable seams without touching this code. The same builder
 (`build_container`) wires the FastAPI app, every CLI process, and the tests —
@@ -133,6 +133,21 @@ fires either way, so the QA join never starves: the workflow COMPLETES with the
 honest funnel (N discovered → M approved). FIFTH chained fan-out-join stage —
 pure YAML, the reducer untouched.
 
+**Increment 9** ships **publishing**: `vpipe publish --limit N` picks the
+top-N `APPROVED` clips by viral_score and enqueues one `publishing` task each
+(idempotency key `publish:{clip_id}` — re-running never re-uploads or
+double-spends quota). The `Publishing` worker uploads the branded video with
+the clip's SEO metadata + custom thumbnail through the new `Publisher` port
+(offline fake for CI; real YouTube Data API v3 adapter behind the optional
+`[youtube]` extra + `vpipe youtube-auth` OAuth flow, credentials under
+gitignored `.secrets/`). Publishing is OPERATOR-triggered, not a pipeline
+stage — the daily quota (~6 uploads) stays under human control until the
+channels increment brings scheduling. `quotaExceeded` is terminal-for-the-day
+(clear DLQ message); a thumbnail refusal on unverified accounts is a benign
+warning. The foundation's `publications` stub table is ALIVE (one history row
+per upload) — its ORM drift from migration 0001 was caught and fixed at DESIGN
+time (the increment-8 compliance lesson, applied preemptively).
+
 ---
 
 ## Requirements
@@ -192,6 +207,7 @@ vpipe run-worker subtitle            # burns phrase-timed captions onto rendered
 vpipe run-worker branding            # overlays tenant logo watermark, emits clip.branded
 vpipe run-worker metadata            # SEO metadata (LLM) + cover thumbnail, emits clip.ready
 vpipe run-worker qa                  # publish gate: tech checks + moderation, emits clip.checked
+vpipe run-worker publishing          # uploads APPROVED clips to YouTube (enqueued by `vpipe publish`)
 ```
 
 Finally, serve the API in another terminal:
@@ -335,6 +351,8 @@ ls storage/local/media/t/<tenant_id>/renders/
 #     <clip>.sub.mp4    + burned captions      (increment 5)
 #     <clip>.branded.mp4  + logo watermark     (increment 6) <- the video to publish
 #     <clip>.thumb.jpg    cover: frame + title (increment 7)
+vpipe youtube-auth                     # one-time OAuth consent (client secret in .secrets/)
+vpipe publish --limit 3                # enqueue top-3 APPROVED clips for upload (quota-aware)
 scripts/run-local.sh stop
 ```
 
@@ -345,6 +363,23 @@ scripts/run-local.sh stop
 > task queue IS cross-process, but the bus is the constraint; the docker
 > profile (Redis Streams) is the multi-process path. The separate
 > `run-relay`/`run-engine`/`run-worker` commands remain for that profile.
+
+> **Publishing real-run notes (learned 2026-07-08/09).**
+> *OAuth behind a corporate proxy:* `vpipe youtube-auth` runs the Desktop-app
+> loopback flow (`run_local_server`); httplib2 SILENTLY ignores env proxies
+> unless `pysocks` is installed — it ships in the `[youtube]` extra for that
+> reason. If you open the consent URL on ANOTHER device, the final
+> `http://localhost:<port>/?code=...` redirect can't reach the listener —
+> copy that redirect URL and `curl` it on THIS machine while `youtube-auth`
+> is still waiting; the token lands in `.secrets/youtube_token.json`.
+> A Testing-status OAuth app expires refresh tokens after ~7 days — add
+> yourself under *Test users*, or Publish the app for long-lived tokens.
+> *Post-upload invariant:* a successful upload spends ~1600 quota units
+> (~6 uploads/day at the default 10k) and the video EXISTS on the platform,
+> so the worker treats ANY `thumbnails.set` failure after it as a warning
+> (`publishing.thumbnail_failed`), never a task failure — a retry/DLQ there
+> would re-upload a duplicate. Custom thumbnails also require a
+> phone-verified account: the 403 refusal is expected until then.
 
 > **Why local whisper and not the NVIDIA omni model for STT?** Tested
 > empirically (2026-07-08) against `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning`
