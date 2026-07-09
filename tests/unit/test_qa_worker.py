@@ -229,6 +229,7 @@ async def test_qa_moderation_reject_rejects_with_reasons() -> None:
         "violations_hate": "none", "violations_adult": "none",
         "violations_violence_or_death": "claims a real death on camera",
         "violations_clickbait_lie": "none", "violations_scam_or_dangerous": "none",
+        "violations_sponsored_ad": "none",
         "approved": False,
     }}))
     ctx = _ctx(clip, movie, llm=llm, video=FakeVideoProcessor(), storage=_storage_for(clip))

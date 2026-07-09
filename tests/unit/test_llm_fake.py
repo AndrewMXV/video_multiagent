@@ -26,7 +26,7 @@ async def test_default_canned_clip_selection_validates_through_schema() -> None:
     sc = await p.complete_structured(_MSGS, schema=ClipSelection)
     assert sc.model == "fake" and sc.usage.input_tokens == 0
     assert len(sc.output.candidates) == 2
-    assert sc.output.candidates[0]["start"] == 0.0 and sc.output.candidates[0]["end"] == 16.0
+    assert sc.output.candidates[0]["start"] == 0.0 and sc.output.candidates[0]["end"] == 30.0
     assert sc.output.candidates[1]["viral_score"] == 0.7
 
 

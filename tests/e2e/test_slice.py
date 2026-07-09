@@ -72,7 +72,7 @@ async def test_slice_movie_to_clips_end_to_end(slice_env):
     # render -> subtitle -> branding -> metadata -> qa fan-outs carried both clips
     # to APPROVED -- the pipeline's new terminal (the publish gate passed).
     assert all(c.status is ClipStatus.APPROVED for c in clips)
-    assert [(c.start_time, c.end_time) for c in clips] == [(0.0, 16.0), (30.0, 48.0)]
+    assert [(c.start_time, c.end_time) for c in clips] == [(0.0, 30.0), (30.0, 60.0)]
     assert clips[0].viral_score == 0.9 and clips[0].emotion == "joy"
     assert clips[0].transcript == "This is a fake transcript. It is deterministic for tests."
     assert clips[1].viral_score == 0.7 and clips[1].emotion == "surprise"
@@ -90,18 +90,18 @@ async def test_slice_movie_to_clips_end_to_end(slice_env):
         assert await env.get_object("media", key) == expected
     obj0 = await env.get_object("media", f"{prefix}/{clips[0].id}.mp4")
     obj1 = await env.get_object("media", f"{prefix}/{clips[1].id}.mp4")
-    assert obj0 == b"FAKE-RENDER-0.000-16.000"
-    assert obj1 == b"FAKE-RENDER-30.000-48.000"
+    assert obj0 == b"FAKE-RENDER-0.000-30.000"
+    assert obj1 == b"FAKE-RENDER-30.000-60.000"
 
     # Subtitles landed end to end, both branches of the subtitle worker proven:
     #
-    #   Clip A [0.0, 16.0) OVERLAPS the fake transcript's speech in [0.0, 4.0), so
+    #   Clip A [0.0, 30.0) OVERLAPS the fake transcript's speech in [0.0, 4.0), so
     #   it took the BURN path: the worker built a styled ASS doc for the window and
     #   the (fake) VIDEO port burned it onto the render. FakeVideoProcessor encodes
     #   that as "FAKE-SUB-" + sha1(ass)[:8] + "-" + <render bytes>[:16]; we derive
     #   the same ASS here (build_ass over the reconstructed segments) so the object
     #   is checked against an INDEPENDENT computation, not the worker's own output.
-    ass_a = build_ass(_FAKE_SEGMENTS, clip_start=0.0, clip_end=16.0, style=SubtitleStyle())
+    ass_a = build_ass(_FAKE_SEGMENTS, clip_start=0.0, clip_end=30.0, style=SubtitleStyle())
     assert ass_a, "clip A overlaps speech -> a non-empty ASS doc (burn path)"
     digest_a = hashlib.sha1(ass_a.encode()).hexdigest()[:8].encode()
     expected_sub_a = b"FAKE-SUB-" + digest_a + b"-" + obj0[:16]
@@ -109,11 +109,11 @@ async def test_slice_movie_to_clips_end_to_end(slice_env):
     assert clips[0].subtitled_bucket == "media"
     assert clips[0].subtitled_key == f"{prefix}/{clips[0].id}.sub.mp4"
 
-    #   Clip B [30.0, 48.0) has NO speech overlap, so build_ass returns "" and the
+    #   Clip B [30.0, 60.0) has NO speech overlap, so build_ass returns "" and the
     #   worker takes the COPY-THROUGH path: it republishes the render bytes verbatim
     #   at the .sub.mp4 key, never invoking the VIDEO port. The subtitled object is
     #   therefore byte-for-byte the render object.
-    ass_b = build_ass(_FAKE_SEGMENTS, clip_start=30.0, clip_end=48.0, style=SubtitleStyle())
+    ass_b = build_ass(_FAKE_SEGMENTS, clip_start=30.0, clip_end=60.0, style=SubtitleStyle())
     assert ass_b == "", "clip B has no speech overlap -> empty ASS (copy-through)"
     assert await env.get_object("media", f"{prefix}/{clips[1].id}.sub.mp4") == obj1
     assert clips[1].subtitled_bucket == "media"

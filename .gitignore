@@ -49,3 +49,5 @@ uv.lock
 # Google OAuth client secrets + tokens (real-run publishing credentials)
 client_secret*.json
 .secrets/
+*.db-shm
+*.db-wal

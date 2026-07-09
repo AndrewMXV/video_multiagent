@@ -20,6 +20,6 @@ stt:
 llm:
   provider: fake
 clip_rules:
-  min_clip_s: 15
+  min_clip_s: 25
   max_clip_s: 60
   max_clips: 8

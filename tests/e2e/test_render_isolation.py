@@ -26,7 +26,7 @@ async def test_terminal_render_failure_is_isolated_to_one_clip(slice_env, monkey
     env = slice_env
     await env.put_source_object("media", "library/isolation.mp4", b"FAKE-VIDEO")
 
-    # Terminal failure for clip A (the [0.0, 16.0) span) only; clip B renders fine.
+    # Terminal failure for clip A (the [0.0, 30.0) span) only; clip B renders fine.
     original = FakeVideoProcessor.render_clip
 
     async def flaky_render(self, src, dst, *, start, end, profile):
@@ -67,7 +67,7 @@ async def test_terminal_render_failure_is_isolated_to_one_clip(slice_env, monkey
     assert clip_b.render_key == f"{prefix}/{clip_b.id}.mp4"
     assert (
         await env.get_object("media", f"{prefix}/{clip_b.id}.mp4")
-        == b"FAKE-RENDER-30.000-48.000"
+        == b"FAKE-RENDER-30.000-60.000"
     )
 
     # Clip A never rendered: it stays DISCOVERED with no render ref, and no object

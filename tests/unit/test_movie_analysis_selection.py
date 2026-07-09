@@ -19,11 +19,12 @@ from vpipe.core.errors import InvariantViolation
 from vpipe.core.ports.llm import LlmMessage
 from vpipe.core.ports.stt import TranscriptSegment
 
-_RULES = ClipRules()   # 15/60/8
+_RULES = ClipRules()   # 25/60/8
 _SEGS = [
     TranscriptSegment(start=0.0, end=10.0, text="alpha"),
     TranscriptSegment(start=10.0, end=20.0, text="bravo"),
     TranscriptSegment(start=20.0, end=30.0, text="charlie"),
+    TranscriptSegment(start=30.0, end=40.0, text="delta"),
 ]
 
 
@@ -31,8 +32,10 @@ def _cand(start: float, end: float, score: float = 0.5, emotion: str = "joy") ->
     return ClipCandidate(start=start, end=end, viral_score=score, emotion=emotion, reason="r")
 
 
-def _sel(*cands: ClipCandidate) -> ClipSelection:
-    return ClipSelection(dominant_emotion="joy", candidates=list(cands))
+def _sel(*cands: ClipCandidate, sponsor_spans=()) -> ClipSelection:
+    return ClipSelection(
+        sponsor_spans=list(sponsor_spans), dominant_emotion="joy", candidates=list(cands)
+    )
 
 
 def _run(sel: ClipSelection, duration: float = 100.0, rules: ClipRules = _RULES):
@@ -40,47 +43,47 @@ def _run(sel: ClipSelection, duration: float = 100.0, rules: ClipRules = _RULES)
 
 
 def test_in_bounds_passthrough_with_derived_excerpt() -> None:
-    [span] = _run(_sel(_cand(0.0, 16.0, 0.9)))
-    assert (span.start, span.end, span.viral_score) == (0.0, 16.0, 0.9)
-    assert span.excerpt == "alpha bravo"      # [0,16) overlaps segs 1+2, not 3
+    [span] = _run(_sel(_cand(0.0, 26.0, 0.9)))
+    assert (span.start, span.end, span.viral_score) == (0.0, 26.0, 0.9)
+    assert span.excerpt == "alpha bravo charlie"   # [0,26) overlaps segs 1-3, not 4
 
 
 def test_clamps_then_drops_and_trims() -> None:
-    assert _run(_sel(_cand(-5.0, 20.0)))[0].start == 0.0             # start clamped
+    assert _run(_sel(_cand(-5.0, 25.0)))[0].start == 0.0             # start clamped
     # 10s after end-clamp -> too short -> drop
     assert _run(_sel(_cand(90.0, 130.0)), duration=100.0) == []
     long = _run(_sel(_cand(0.0, 90.0)))[0]
     assert long.end == 60.0                                    # trimmed to start+max, hook kept
     assert _run(_sel(_cand(50.0, 40.0))) == []                 # inverted -> drop
-    assert _run(_sel(_cand(0.0, 10.0))) == []                  # too short -> DROP, never padded
-    nan_cand = ClipCandidate(start=math.nan, end=20.0, viral_score=0.5, emotion="joy", reason="r")
+    assert _run(_sel(_cand(0.0, 20.0))) == []                  # too short -> DROP, never padded
+    nan_cand = ClipCandidate(start=math.nan, end=30.0, viral_score=0.5, emotion="joy", reason="r")
     assert _run(_sel(nan_cand)) == []
 
 
 def test_score_clamped_both_directions() -> None:
-    assert _run(_sel(_cand(0.0, 20.0, 1.7)))[0].viral_score == 1.0
-    assert _run(_sel(_cand(0.0, 20.0, -0.2)))[0].viral_score == 0.0
+    assert _run(_sel(_cand(0.0, 30.0, 1.7)))[0].viral_score == 1.0
+    assert _run(_sel(_cand(0.0, 30.0, -0.2)))[0].viral_score == 0.0
 
 
 def test_overlap_keeps_higher_score_and_duplicates_collapse() -> None:
-    spans = _run(_sel(_cand(0.0, 20.0, 0.5), _cand(10.0, 30.0, 0.9), _cand(10.0, 30.0, 0.9)))
-    assert [(s.start, s.end) for s in spans] == [(10.0, 30.0)]
+    spans = _run(_sel(_cand(0.0, 30.0, 0.5), _cand(15.0, 45.0, 0.9), _cand(15.0, 45.0, 0.9)))
+    assert [(s.start, s.end) for s in spans] == [(15.0, 45.0)]
 
 
 def test_adjacent_half_open_spans_do_not_overlap() -> None:
-    spans = _run(_sel(_cand(0.0, 20.0, 0.5), _cand(20.0, 40.0, 0.9)))
+    spans = _run(_sel(_cand(0.0, 25.0, 0.5), _cand(25.0, 50.0, 0.9)))
     assert len(spans) == 2 and spans[0].start == 0.0                 # returned sorted by start
 
 
 def test_cap_by_score_not_input_order() -> None:
-    cands = [_cand(i * 20.0, i * 20.0 + 16.0, score=i / 10) for i in range(10)]  # scores 0.0..0.9
+    cands = [_cand(i * 30.0, i * 30.0 + 26.0, score=i / 10) for i in range(10)]  # scores 0.0..0.9
     spans = _run(_sel(*cands), duration=400.0)
     assert len(spans) == _RULES.max_clips
     assert min(s.viral_score for s in spans) == pytest.approx(0.2)   # lowest two dropped
 
 
 def test_shuffled_input_is_deterministic() -> None:
-    cands = [_cand(i * 20.0, i * 20.0 + 16.0, score=(i % 5) / 5) for i in range(10)]
+    cands = [_cand(i * 30.0, i * 30.0 + 26.0, score=(i % 5) / 5) for i in range(10)]
     a = _run(_sel(*cands), duration=400.0)
     shuffled = list(cands)
     random.Random(7).shuffle(shuffled)
@@ -94,12 +97,12 @@ def test_empty_selection_returns_empty() -> None:
 
 def test_prompt_renders_segments_and_rules() -> None:
     msgs = build_discovery_prompt(
-        title="T", language="en", duration=30.0, segments=_SEGS, rules=_RULES,
+        title="T", language="en", duration=40.0, segments=_SEGS, rules=_RULES,
     )
-    assert msgs[0].role == "system" and "15" in msgs[0].content and "60" in msgs[0].content
-    # segments are fed as coalesced >=15s blocks (real timestamps, text joined)
+    assert msgs[0].role == "system" and "25" in msgs[0].content and "60" in msgs[0].content
+    # segments are fed as coalesced >=12s blocks (real timestamps, text joined)
     assert "[0.0-20.0] alpha bravo" in msgs[1].content
-    assert "[20.0-30.0] charlie" in msgs[1].content
+    assert "[20.0-40.0] charlie delta" in msgs[1].content
 
 
 def test_estimate_tokens_is_chars_over_four() -> None:
@@ -127,10 +130,11 @@ def test_validate_candidates_never_exceeds_duration_after_rounding() -> None:
     """
     duration = 582.366621
     selection = ClipSelection(
+        sponsor_spans=[],
         dominant_emotion="surprise",
         candidates=[
             ClipCandidate(
-                start=560.0, end=600.0, viral_score=0.9, emotion="surprise", reason="t"
+                start=540.0, end=600.0, viral_score=0.9, emotion="surprise", reason="t"
             ),
         ]
     )
@@ -155,8 +159,134 @@ def test_prompt_pins_min_duration_as_hard_rule() -> None:
     system = messages[0].content
     assert "HARD RULES" in system
     assert "INVALID and will be discarded" in system
-    assert "MINI-STORY" in system
-    assert "ONE block or 2-3 CONSECUTIVE blocks" in system
+    assert "ONE complete story" in system
+    assert "2-4 CONSECUTIVE blocks" in system
+    # story-shaped boundaries, not whisper-phrase boundaries
+    assert "never mid-thought" in system and "payoff" in system
+
+
+def test_prompt_excludes_sponsor_ad_content() -> None:
+    """User-visible regression: the Shopify sponsor read of the source video
+    sailed through discovery (one clip even got titled '(Shopify Ad)'). The
+    system prompt must declare sponsor/ad blocks INVALID candidates."""
+    messages = build_discovery_prompt(
+        title="t", language="en", duration=600.0,
+        segments=[TranscriptSegment(start=0.0, end=2.0, text="x")], rules=ClipRules(),
+    )
+    system = messages[0].content
+    assert "NEVER select sponsor or ad content" in system
+    assert "'sponsored by'" in system
+    assert "promo codes" in system
+    assert "FIRST fill sponsor_spans" in system
+
+
+def test_sponsor_spans_lead_the_schema() -> None:
+    """SPONSOR-FIRST order is load-bearing (same trick as moderation's
+    REASONS-FIRST): the model must detect ads BEFORE selecting candidates."""
+    assert next(iter(ClipSelection.model_json_schema()["properties"])) == "sponsor_spans"
+
+
+def test_declared_sponsor_spans_drop_overlapping_candidates() -> None:
+    """Probe-proven: the prompt-only ad ban was ignored (2/8 spans overlapped
+    the real Shopify read in both runs) — exclusion must be deterministic."""
+    from vpipe.contexts.movies.analysis import SponsorSpan
+
+    ad = SponsorSpan(start=20.0, end=40.0, reason="shopify read")
+    spans = _run(_sel(
+        _cand(0.0, 30.0, 0.9),     # overlaps [20,40) -> dropped despite top score
+        _cand(40.0, 70.0, 0.8),    # clear of the ad -> kept
+        sponsor_spans=[ad],
+    ))
+    assert [(s.start, s.end) for s in spans] == [(40.0, 70.0)]
+
+
+def test_malformed_sponsor_spans_are_ignored() -> None:
+    from vpipe.contexts.movies.analysis import SponsorSpan
+
+    bad = [
+        SponsorSpan(start=math.nan, end=40.0, reason="nan"),
+        SponsorSpan(start=50.0, end=50.0, reason="empty"),
+        SponsorSpan(start=70.0, end=65.0, reason="inverted"),
+    ]
+    spans = _run(_sel(_cand(0.0, 30.0, 0.9), sponsor_spans=bad))
+    assert [(s.start, s.end) for s in spans] == [(0.0, 30.0)]
+
+
+def _seg(start: float, end: float, text: str) -> TranscriptSegment:
+    return TranscriptSegment(start=start, end=end, text=text)
+
+
+def test_detect_sponsor_spans_expands_domain_anchor_to_brand_mentions() -> None:
+    """Mirrors the real Shopify read: the brand is introduced ~35s before the
+    spoken '.com' CTA — the detected span must cover the WHOLE read."""
+    from vpipe.contexts.movies.analysis import detect_sponsor_spans
+
+    segments = [
+        _seg(0.0, 10.0, "the prank begins here"),
+        _seg(516.0, 520.0, "What Speed forgot to mention is how I use Shopify to sell."),
+        _seg(520.0, 524.0, "Shopify powers my business."),
+        _seg(542.0, 544.0, "And that's where Shopify comes in clutch."),
+        _seg(551.0, 554.0, "Go to Shopify.com slash mystery to turn that dream."),
+        _seg(560.0, 570.0, "back to the story now"),
+    ]
+    assert detect_sponsor_spans(segments) == [(516.0, 554.0)]
+
+
+def test_detect_sponsor_spans_anchors_without_domain_and_merges() -> None:
+    from vpipe.contexts.movies.analysis import detect_sponsor_spans
+
+    segments = [
+        _seg(0.0, 5.0, "today's video is sponsored by our friends"),
+        _seg(5.0, 9.0, "use code VIRAL for 20% off"),
+        _seg(100.0, 105.0, "the story continues"),
+    ]
+    assert detect_sponsor_spans(segments) == [(0.0, 9.0)]  # adjacent anchors merged
+
+
+def test_detect_sponsor_spans_clean_transcript_finds_nothing() -> None:
+    from vpipe.contexts.movies.analysis import detect_sponsor_spans
+
+    segments = [
+        _seg(0.0, 5.0, "we built a fake studio"),
+        _seg(5.0, 9.0, "everyone believed the stream was live"),
+    ]
+    assert detect_sponsor_spans(segments) == []
+
+
+def test_detected_ad_spans_drop_candidates_and_reach_the_prompt() -> None:
+    from vpipe.contexts.movies.analysis import detect_sponsor_spans
+
+    segments = [
+        _seg(0.0, 30.0, "story part one and two"),
+        _seg(30.0, 45.0, "go to Brand.com slash deal for 50% off"),
+        _seg(45.0, 90.0, "story part three"),
+    ]
+    assert detect_sponsor_spans(segments) == [(30.0, 45.0)]
+    # validator drops the overlapping candidate even though the model
+    # declared NO sponsor spans (empirically its usual behavior)
+    spans = validate_candidates(
+        _sel(_cand(20.0, 50.0, 0.9), _cand(45.0, 80.0, 0.5)),
+        segments=segments, movie_duration=90.0, rules=_RULES,
+    )
+    assert [(s.start, s.end) for s in spans] == [(45.0, 80.0)]
+    # and the prompt warns the model upfront
+    msgs = build_discovery_prompt(
+        title="t", language="en", duration=90.0, segments=segments, rules=_RULES,
+    )
+    assert "Known ad spans" in msgs[1].content and "[30.0-45.0]" in msgs[1].content
+
+
+def test_block_size_decoupled_from_min_clip() -> None:
+    """Blocks must be ~HALF the minimum span: when block == min_clip_s every
+    single block was a valid span and the model lazily took one block —
+    bare-minimum clips cut at whisper-phrase boundaries."""
+    from vpipe.contexts.movies.analysis import _BLOCK_S
+
+    rules = ClipRules()
+    assert _BLOCK_S <= rules.min_clip_s / 2
+    assert f"~{_BLOCK_S:.0f}-" in build_discovery_prompt(
+        title="t", language="en", duration=40.0, segments=_SEGS, rules=rules,
+    )[0].content
 
 
 def test_coalesce_segments_blocks_meet_minimum() -> None:
@@ -191,6 +321,6 @@ def test_prompt_feeds_coalesced_blocks_not_raw_segments() -> None:
         title="t", language="en", duration=40.0, segments=segs, rules=ClipRules(),
     )
     user = messages[1].content
-    # raw 4s lines must NOT appear; 16s blocks must
+    # raw 4s lines must NOT appear; ~12s blocks must
     assert "[0.0-4.0]" not in user
-    assert "[0.0-16.0]" in user
+    assert "[0.0-12.0]" in user

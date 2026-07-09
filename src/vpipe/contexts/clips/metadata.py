@@ -61,11 +61,18 @@ def build_metadata_prompt(
     rules: MetaRules,
 ) -> list[LlmMessage]:
     system = (
-        f"You write YouTube Shorts metadata IN the language with ISO code '{language}' "
+        "You write YouTube Shorts metadata for a CLIPS CHANNEL that curates "
+        "highlights from other creators' videos. You are NOT the original "
+        "creator: describe what happens in the clip in the THIRD PERSON — "
+        "NEVER first person ('I', 'my', 'we') as if you made or lived it. "
+        "Do NOT reuse or quote the original video's title in your title; write "
+        "your own title about the clip's moment.\n"
+        f"Write IN the language with ISO code '{language}' "
         "(title, description, hashtags all in that language).\n"
         f"HARD RULES: title <= {rules.title_max_chars} chars, a punchy hook, no clickbait "
-        "lies; description is 1-3 sentences ending with a call-to-action; "
-        f"5-{rules.max_hashtags} hashtags, each starting with '#', no spaces inside a tag."
+        "lies; description is 1-3 sentences about the clip, ending with a "
+        f"call-to-action; 5-{rules.max_hashtags} hashtags, each starting with '#', "
+        "no spaces inside a tag."
     )
     context = [f"Movie: {movie_title}"]
     if emotion:
@@ -93,13 +100,29 @@ def _normalize_hashtag(raw: str) -> str | None:
     return f"#{tag}" if tag else None
 
 
-def normalize_metadata(meta: ClipMeta, *, fallback_title: str, rules: MetaRules) -> ClipMeta:
-    """Deterministic clamp: the returned metadata ALWAYS satisfies the rules."""
+def normalize_metadata(
+    meta: ClipMeta,
+    *,
+    fallback_title: str,
+    rules: MetaRules,
+    credit_title: str | None = None,
+) -> ClipMeta:
+    """Deterministic clamp: the returned metadata ALWAYS satisfies the rules.
+
+    ``credit_title`` (the source movie's title) appends a curator credit line to
+    the description — added HERE, not by the LLM, so every published clip
+    carries attribution regardless of model behavior; the body is capped so
+    description + credit still fits ``description_max_chars``.
+    """
     title = _WS.sub(" ", meta.title).strip() or fallback_title
     title = _cap_at_word_boundary(title, rules.title_max_chars)
 
+    credit = f'\n\nClip from: "{credit_title.strip()}"' if credit_title else ""
     description = _WS.sub(" ", meta.description).strip()
-    description = _cap_at_word_boundary(description, rules.description_max_chars)
+    description = _cap_at_word_boundary(
+        description, max(1, rules.description_max_chars - len(credit))
+    )
+    description = f"{description}{credit}".strip()
 
     hashtags: list[str] = []
     seen: set[str] = set()
