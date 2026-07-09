@@ -17,8 +17,8 @@ Injection: monkeypatch ``FakeVideoProcessor.overlay_logo`` (the class, so it tak
 effect even though the resolver has cached the instance), keyed on the subtitled ``src``
 bytes. Clip A is the only BURN-path clip, so its ``.sub.mp4`` (this worker's ``src``)
 starts with ``b"FAKE-SUB-"``; clip B's copy-through ``.sub.mp4`` is
-``b"FAKE-RENDER-30.000-48.000"``. That is the robust discriminator -- do NOT key on
-``b"0.000-16.000"``: the burn fake keeps only ``src_bytes[:16] == b"FAKE-RENDER-0.00"``,
+``b"FAKE-RENDER-30.000-60.000"``. That is the robust discriminator -- do NOT key on
+``b"0.000-30.000"``: the burn fake keeps only ``src_bytes[:16] == b"FAKE-RENDER-0.00"``,
 so that substring never survives into clip A's subtitled bytes.
 """
 from __future__ import annotations
@@ -43,7 +43,7 @@ async def test_terminal_branding_failure_is_isolated_to_one_clip(slice_env, monk
 
     # Terminal overlay failure for clip A only. Clip A is the burn-path clip, so its
     # subtitled bytes (this worker's src) start with b"FAKE-SUB-"; clip B's copy-through
-    # .sub.mp4 is b"FAKE-RENDER-30.000-48.000", so we DELEGATE to the real overlay for it.
+    # .sub.mp4 is b"FAKE-RENDER-30.000-60.000", so we DELEGATE to the real overlay for it.
     original = FakeVideoProcessor.overlay_logo
 
     async def flaky_overlay(self, src, dst, *, logo, profile):

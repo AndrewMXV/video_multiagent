@@ -190,6 +190,8 @@ async def test_metadata_generates_and_marks_ready() -> None:
 
     assert clip.status is ClipStatus.READY
     assert clip.seo_title == meta.title
+    # the worker threads credit_title=movie.title into normalize_metadata
+    assert clip.seo_description.endswith('\n\nClip from: "My Movie"')
     assert clip.hashtags == meta.hashtags
     assert clip.thumb_key == expected_key
     events = [e for e, _ in result.events if e.event_type == "clip.ready"]

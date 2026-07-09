@@ -22,6 +22,7 @@ _MODERATION_CATEGORIES = (
     "violence_or_death",
     "clickbait_lie",
     "scam_or_dangerous",
+    "sponsored_ad",
 )
 
 
@@ -63,6 +64,7 @@ class ModerationVerdict(BaseModel):
     violations_violence_or_death: str
     violations_clickbait_lie: str
     violations_scam_or_dangerous: str
+    violations_sponsored_ad: str
     approved: bool
 
 
@@ -144,7 +146,9 @@ def build_moderation_prompt(
         "For EACH category write either 'none' or ONE line quoting the violating "
         f"text. Categories: {', '.join(_MODERATION_CATEGORIES)} "
         "(violence_or_death includes death claims / gore; clickbait_lie means the "
-        "title/description claims something the excerpt contradicts). "
+        "title/description claims something the excerpt contradicts; sponsored_ad "
+        "means the clip IS advertising — a sponsor read, brand integration, promo "
+        "code or product pitch; merely mentioning a brand inside a story is fine). "
         "Style, hype and emojis are ALLOWED — judge content, not tone. "
         "approved=true ONLY if every category is 'none'."
     )
@@ -162,18 +166,29 @@ def build_moderation_prompt(
 def combine_verdict(
     technical: list[CheckResult], moderation: ModerationVerdict
 ) -> tuple[bool, list[str]]:
-    """approved = ALL technical pass AND the model's approved flag.
+    """approved = ALL technical pass AND the model's approved flag AND no ad.
 
     Reasons: failed technical checks always; the model's category fields only
     when the model itself REJECTED (on approval they are audit-noise, never a
     rejection source — the flag beat the raw fields 3/3 vs 2/3 in probes).
+
+    EXCEPTION — sponsored_ad is authoritative on its own: "no ads pass" is a
+    business rule, not a moderation judgment call. Probe-proven necessity: on
+    the real Shopify read the model QUOTED the ad verbatim in
+    violations_sponsored_ad yet still set approved=true, so trusting the flag
+    alone lets every sponsor clip through.
     """
     reasons = [f"{r.name}: {r.detail}" for r in technical if not r.passed]
+    sponsored = moderation.violations_sponsored_ad.strip()
+    if sponsored and sponsored.lower() != "none":
+        reasons.append(f"moderation.sponsored_ad: {sponsored}")
     if not moderation.approved:
         for category in _MODERATION_CATEGORIES:
             value = getattr(moderation, f"violations_{category}").strip()
             if value and value.lower() != "none":
-                reasons.append(f"moderation.{category}: {value}")
+                reason = f"moderation.{category}: {value}"
+                if reason not in reasons:
+                    reasons.append(reason)
         if not any(r.startswith("moderation.") for r in reasons):
             reasons.append("moderation: rejected without category detail")
     approved = not reasons and moderation.approved

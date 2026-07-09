@@ -114,7 +114,7 @@ class LlmSettings(BaseModel):
 class ClipRulesSettings(BaseModel):
     """Deterministic candidate-clip filtering rules (consumed by MovieAnalysis)."""
 
-    min_clip_s: float = 15.0
+    min_clip_s: float = 25.0
     max_clip_s: float = 60.0
     max_clips: int = 8
 

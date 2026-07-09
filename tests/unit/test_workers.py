@@ -414,9 +414,9 @@ class _CountingLlm:
 
 
 def _selection_two_spans() -> ClipSelection:
-    return ClipSelection(dominant_emotion="joy", candidates=[
-        ClipCandidate(start=0.0, end=16.0, viral_score=0.9, emotion="joy", reason="hook"),
-        ClipCandidate(start=30.0, end=48.0, viral_score=0.7, emotion="surprise", reason="twist"),
+    return ClipSelection(sponsor_spans=[], dominant_emotion="joy", candidates=[
+        ClipCandidate(start=0.0, end=30.0, viral_score=0.9, emotion="joy", reason="hook"),
+        ClipCandidate(start=30.0, end=60.0, viral_score=0.7, emotion="surprise", reason="twist"),
     ])
 
 
@@ -530,7 +530,7 @@ async def test_movie_analysis_retryable_and_output_errors_propagate() -> None:
 async def test_movie_analysis_all_invalid_candidates_is_terminal() -> None:
     from vpipe.workers.movie_analysis import MovieAnalysis
 
-    bad = ClipSelection(dominant_emotion="joy", candidates=[
+    bad = ClipSelection(sponsor_spans=[], dominant_emotion="joy", candidates=[
         ClipCandidate(start=0.0, end=5.0, viral_score=0.9, emotion="joy", reason="too short"),
     ])
     movie, ctx, _ = _transcribed_env(llm=_CountingLlm(selection=bad))

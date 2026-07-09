@@ -2,13 +2,13 @@
 
 Mirror of ``test_render_isolation`` one stage later. Both clips render fine, so
 the render join completes and the subtitle fan-out dispatches one ``subtitle``
-task per clip. Clip A [0.0, 16.0) OVERLAPS the fake transcript's speech, so its
+task per clip. Clip A [0.0, 30.0) OVERLAPS the fake transcript's speech, so its
 worker takes the BURN path and calls the VIDEO port's ``burn_subtitles`` -- which
 we monkeypatch to raise a plain ``RuntimeError`` (a TERMINAL failure, NOT a
 ``RetryableError``). That dead-letters clip A's ONE subtitle task on its very
 first attempt (the platform-wide DLQ contract: ``nack(retry_in=None)`` fires
 immediately, never re-paying the same terminal failure). It does NOT poison its
-sibling: clip B [30.0, 48.0) has no speech overlap, so it takes the COPY-THROUGH
+sibling: clip B [30.0, 60.0) has no speech overlap, so it takes the COPY-THROUGH
 path (``burn_subtitles`` is never invoked for it) and reaches SUBTITLED with its
 ``.sub.mp4`` object. The subtitle join therefore never reaches its expected count,
 so the workflow stays RUNNING (partial success), proven per-clip.
@@ -31,10 +31,10 @@ async def test_terminal_subtitle_failure_is_isolated_to_one_clip(slice_env, monk
     await env.put_source_object("media", "library/sub-isolation.mp4", b"FAKE-VIDEO")
 
     # Terminal burn failure for clip A only. Clip A is the burn-path clip: its
-    # render bytes are FAKE-RENDER-0.000-16.000, so we key on that span. Clip B is
+    # render bytes are FAKE-RENDER-0.000-30.000, so we key on that span. Clip B is
     # copy-through and never invokes burn_subtitles, so it can never trip this.
     async def flaky_burn(self, src, dst, *, subtitles):
-        if b"0.000-16.000" in src.read_bytes():  # clip A's render
+        if b"0.000-30.000" in src.read_bytes():  # clip A's render
             raise RuntimeError("injected terminal subtitle-burn failure for clip A")
         raise AssertionError("burn_subtitles must only run for the burn-path clip A")
 
@@ -70,9 +70,9 @@ async def test_terminal_subtitle_failure_is_isolated_to_one_clip(slice_env, monk
     # objects both exist, carrying their distinct canned bytes.
     assert clip_a.render_key == f"{prefix}/{clip_a.id}.mp4"
     assert clip_b.render_key == f"{prefix}/{clip_b.id}.mp4"
-    assert await env.get_object("media", f"{prefix}/{clip_a.id}.mp4") == b"FAKE-RENDER-0.000-16.000"
+    assert await env.get_object("media", f"{prefix}/{clip_a.id}.mp4") == b"FAKE-RENDER-0.000-30.000"
     render_b = await env.get_object("media", f"{prefix}/{clip_b.id}.mp4")
-    assert render_b == b"FAKE-RENDER-30.000-48.000"
+    assert render_b == b"FAKE-RENDER-30.000-60.000"
 
     # Clip B (copy-through) subtitled cleanly: SUBTITLED, with a .sub.mp4 object
     # that is the render bytes verbatim (no VIDEO port involved).
@@ -81,7 +81,7 @@ async def test_terminal_subtitle_failure_is_isolated_to_one_clip(slice_env, monk
     assert clip_b.subtitled_key == f"{prefix}/{clip_b.id}.sub.mp4"
     assert (
         await env.get_object("media", f"{prefix}/{clip_b.id}.sub.mp4")
-        == b"FAKE-RENDER-30.000-48.000"
+        == b"FAKE-RENDER-30.000-60.000"
     )
 
     # Clip A (burn path) never got past the failed burn: it stays RENDERED with its

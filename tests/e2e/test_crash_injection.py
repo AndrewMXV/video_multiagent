@@ -37,7 +37,7 @@ async def test_crash_between_commit_and_ack_is_idempotent(slice_env, monkeypatch
     # re-derives/duplicates the enriched spans either).
     clips = sorted(await env.list_clips(movie_id), key=lambda c: c.start_time)
     assert len(clips) == 2
-    assert [(c.start_time, c.end_time) for c in clips] == [(0.0, 16.0), (30.0, 48.0)]
+    assert [(c.start_time, c.end_time) for c in clips] == [(0.0, 30.0), (30.0, 60.0)]
     assert clips[0].viral_score == 0.9 and clips[0].emotion == "joy"
     assert clips[1].viral_score == 0.7 and clips[1].emotion == "surprise"
 

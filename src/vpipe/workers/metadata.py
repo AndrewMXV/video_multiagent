@@ -84,7 +84,12 @@ class Metadata(Worker):
         )
         # may raise RetryableError (transient) or LlmOutputError (terminal)
         completion = await llm.complete_structured(messages, schema=ClipMeta)
-        meta = normalize_metadata(completion.output, fallback_title=movie.title, rules=rules)
+        meta = normalize_metadata(
+            completion.output,
+            fallback_title=movie.title,
+            rules=rules,
+            credit_title=movie.title,
+        )
 
         storage = ctx.resolver.resolve(ProviderKind.STORAGE)
         video = ctx.resolver.resolve(ProviderKind.VIDEO)
