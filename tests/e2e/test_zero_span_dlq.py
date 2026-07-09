@@ -35,7 +35,7 @@ from vpipe.core.ports.workflow import WorkflowStatus
 from vpipe.plugins.llm_fake import FakeLlmConfig, FakeLlmProvider
 
 _ZERO_SPAN_CANNED = {
-    "ClipSelection": {"dominant_emotion": "joy", "candidates": []},
+    "ClipSelection": {"sponsor_spans": [], "dominant_emotion": "joy", "candidates": []},
 }
 
 

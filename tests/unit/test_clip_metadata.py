@@ -91,6 +91,46 @@ def test_normalize_collapses_whitespace_and_caps_description() -> None:
     assert len(meta.description) <= MetaRules().description_max_chars
 
 
+def test_prompt_pins_third_person_curator_voice() -> None:
+    """User-visible regression: metadata came out in the ORIGINAL AUTHOR's
+    first-person voice ('how I tricked...') — the prompt never said we are a
+    clips channel. Pin the curator framing and the first-person ban."""
+    msgs = build_metadata_prompt(
+        movie_title="M", language="en", emotion="joy", viral_score=0.5,
+        excerpt="x", rules=MetaRules(),
+    )
+    system = msgs[0].content
+    assert "CLIPS CHANNEL" in system
+    assert "NOT the original" in system
+    assert "THIRD PERSON" in system
+    assert "'I', 'my', 'we'" in system
+
+
+def test_normalize_appends_credit_line_deterministically() -> None:
+    meta = normalize_metadata(
+        _meta(), fallback_title="F", rules=MetaRules(),
+        credit_title="How I Tricked The Internet",
+    )
+    assert meta.description.endswith('\n\nClip from: "How I Tricked The Internet"')
+    # the body still comes first, untouched
+    assert meta.description.startswith("Watch how I pulled it off. Subscribe!")
+
+
+def test_normalize_credit_line_fits_description_cap() -> None:
+    rules = MetaRules()
+    meta = normalize_metadata(
+        _meta(description="x" * 1000), fallback_title="F", rules=rules,
+        credit_title="Some Very Long Original Movie Title",
+    )
+    assert len(meta.description) <= rules.description_max_chars
+    assert meta.description.endswith('Clip from: "Some Very Long Original Movie Title"')
+
+
+def test_normalize_without_credit_title_appends_nothing() -> None:
+    meta = normalize_metadata(_meta(), fallback_title="F", rules=MetaRules())
+    assert "Clip from:" not in meta.description
+
+
 # --- wrap_title ---------------------------------------------------------------
 
 def test_wrap_title_wraps_at_word_boundaries() -> None:

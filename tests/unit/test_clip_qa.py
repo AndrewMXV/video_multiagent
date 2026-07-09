@@ -31,7 +31,8 @@ def _run(**kw):
 def _verdict(approved=True, **fields) -> ModerationVerdict:
     base = {f: "none" for f in (
         "violations_hate", "violations_adult", "violations_violence_or_death",
-        "violations_clickbait_lie", "violations_scam_or_dangerous")}
+        "violations_clickbait_lie", "violations_scam_or_dangerous",
+        "violations_sponsored_ad")}
     return ModerationVerdict(**{**base, **fields}, approved=approved)
 
 
@@ -82,9 +83,12 @@ def test_moderation_prompt_pins_categories_and_language() -> None:
         title="T", description="D", hashtags=["#a"], excerpt="x", language="ru",
     )
     system = msgs[0].content
-    for cat in ("hate", "adult", "violence_or_death", "clickbait_lie", "scam_or_dangerous"):
+    for cat in ("hate", "adult", "violence_or_death", "clickbait_lie",
+                "scam_or_dangerous", "sponsored_ad"):
         assert cat in system
     assert "'none'" in system and "ALLOWED" in system
+    # sponsored_ad is defined as ad-content, with a mention-is-fine carve-out
+    assert "sponsor read" in system and "mentioning a brand" in system
     assert "Language: ru" in msgs[1].content and "Hashtags: #a" in msgs[1].content
 
 
@@ -107,3 +111,19 @@ def test_combine_verdict_moderation_categories_ignored_when_approved() -> None:
     approved, reasons = combine_verdict(
         ok, _verdict(True, violations_clickbait_lie="borderline hype"))
     assert approved and reasons == []
+
+
+def test_combine_verdict_sponsored_ad_is_authoritative() -> None:
+    """Probe-proven: on the real Shopify read the model QUOTED the ad verbatim
+    in violations_sponsored_ad yet still set approved=true. 'No ads pass' is a
+    business rule — a non-'none' sponsored_ad rejects REGARDLESS of the flag."""
+    ok = [CheckResult(name="x", passed=True, detail="ok")]
+    approved, reasons = combine_verdict(
+        ok, _verdict(True, violations_sponsored_ad="reads a Shopify promo code"))
+    assert not approved
+    assert reasons == ["moderation.sponsored_ad: reads a Shopify promo code"]
+    # and no duplicate reason when the model also rejects on its own
+    approved, reasons = combine_verdict(
+        ok, _verdict(False, violations_sponsored_ad="reads a Shopify promo code"))
+    assert not approved
+    assert reasons == ["moderation.sponsored_ad: reads a Shopify promo code"]

@@ -17,9 +17,9 @@ from vpipe.core.ports.plugins import PluginFactory, ProviderKind
 TModel = TypeVar("TModel", bound=BaseModel)
 
 # Coherent with the OTHER fakes: FakeVideo duration=90.0 (both spans inside);
-# durations 16s/18s >= min_clip_s=15; span 1 [0,16) overlaps both FakeStt
+# durations 30s/30s >= min_clip_s=25; span 1 [0,30) overlaps both FakeStt
 # segments [0,2)+[2,4) so its derived excerpt is the full fake transcript;
-# span 2 [30,48) overlaps nothing so its excerpt is "" (e2e asserts that).
+# span 2 [30,60) overlaps nothing so its excerpt is "" (e2e asserts that).
 _DEFAULT_CANNED: dict[str, dict] = {
     "ModerationVerdict": {
         "violations_hate": "none",
@@ -27,6 +27,7 @@ _DEFAULT_CANNED: dict[str, dict] = {
         "violations_violence_or_death": "none",
         "violations_clickbait_lie": "none",
         "violations_scam_or_dangerous": "none",
+        "violations_sponsored_ad": "none",
         "approved": True,
     },
     "ClipMeta": {
@@ -35,18 +36,19 @@ _DEFAULT_CANNED: dict[str, dict] = {
         "hashtags": ["#shorts", "#fake", "#viral"],
     },
     "ClipSelection": {
+        "sponsor_spans": [],
         "dominant_emotion": "joy",
         "candidates": [
             {
                 "start": 0.0,
-                "end": 16.0,
+                "end": 30.0,
                 "viral_score": 0.9,
                 "emotion": "joy",
                 "reason": "fake: deterministic top candidate",
             },
             {
                 "start": 30.0,
-                "end": 48.0,
+                "end": 60.0,
                 "viral_score": 0.7,
                 "emotion": "surprise",
                 "reason": "fake: deterministic second candidate",

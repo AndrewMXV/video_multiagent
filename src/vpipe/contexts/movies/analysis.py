@@ -8,6 +8,7 @@ segment as "[start-end] text"; validate_candidates() arbitrates on our side
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Sequence
 from typing import Literal
 
@@ -31,9 +32,26 @@ class ClipCandidate(BaseModel):
     reason: str           # one line; goes to movie.meta only, never on Clip or the event
 
 
-class ClipSelection(BaseModel):
+class SponsorSpan(BaseModel):
+    """A transcript span the model identifies as sponsor/ad content."""
+
     model_config = ConfigDict(extra="forbid")
 
+    start: float
+    end: float
+    reason: str           # one line naming the brand/offer; audit-only
+
+
+class ClipSelection(BaseModel):
+    """SPONSOR-FIRST field order is load-bearing (same empirically-proven trick
+    as the moderation schema's REASONS-FIRST): the model lists ad spans BEFORE
+    selecting candidates, and validate_candidates() then drops any candidate
+    overlapping a declared sponsor span — a prompt-only ban was ignored on the
+    real Shopify read (probe: 2/8 spans overlapped the ad in both runs)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sponsor_spans: list[SponsorSpan]
     dominant_emotion: Emotion
     candidates: list[ClipCandidate]
 
@@ -41,9 +59,66 @@ class ClipSelection(BaseModel):
 class ClipRules(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    min_clip_s: float = 15.0
+    min_clip_s: float = 25.0
     max_clip_s: float = 60.0
     max_clips: int = 8
+
+
+# Prompt-block size, DECOUPLED from min_clip_s: a span is 2-4 consecutive
+# blocks, so blocks must be roughly HALF the minimum span. The old scheme
+# (block == min_clip_s) made every single block a valid span, and the model
+# lazily took ONE block — bare-minimum clips cut at whisper-phrase (not story)
+# boundaries. That was the user-visible "clips are too short / cut mid-context".
+_BLOCK_S = 12.0
+
+# Sponsor-read detection (deterministic layer). Empirical necessity: the model
+# ignored a prompt-only ad ban AND left sponsor_spans empty in 2/2 discovery
+# probes, and a dedicated ad-scan call found the Shopify read in only 1/2 runs.
+# Sponsor reads are formulaic, so anchor on their CTA language instead:
+_AD_ANCHOR = re.compile(
+    r"(?i)\b(?:sponsor\w*|promo\s?codes?|use code|coupon|free trial|\d+% off)\b"
+)
+# "Go to Shopify.com slash mystery" — a spoken domain is the strongest anchor
+# and NAMES the brand, letting us expand to every nearby same-brand mention.
+_AD_DOMAIN = re.compile(r"(?i)\b([a-z0-9][a-z0-9-]*)\.(?:com|net|org|io|gg)\b")
+_BRAND_WINDOW_S = 60.0
+
+
+def detect_sponsor_spans(
+    segments: Sequence[TranscriptSegment],
+) -> list[tuple[float, float]]:
+    """Deterministically locate sponsor reads by their CTA anchors.
+
+    Every segment matching an ad anchor starts a span; when the anchor names a
+    domain, the span expands to cover every mention of that brand within
+    ±``_BRAND_WINDOW_S`` (a read introduces the brand well before its CTA —
+    the real Shopify read runs 516-554s but only says ".com" at 551s).
+    Overlapping/adjacent spans are merged. Returns real segment timestamps.
+    """
+    raw: list[tuple[float, float]] = []
+    for seg in segments:
+        domain = _AD_DOMAIN.search(seg.text)
+        if not domain and not _AD_ANCHOR.search(seg.text):
+            continue
+        start, end = seg.start, seg.end
+        if domain:
+            brand = domain.group(1).lower()
+            for s in segments:
+                if (
+                    abs(s.start - seg.start) <= _BRAND_WINDOW_S
+                    and brand in s.text.lower()
+                ):
+                    start = min(start, s.start)
+                    end = max(end, s.end)
+        raw.append((start, end))
+    raw.sort()
+    merged: list[tuple[float, float]] = []
+    for start, end in raw:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
 
 
 def coalesce_segments(
@@ -53,8 +128,8 @@ def coalesce_segments(
 
     Real-run finding: models (reasoning or not) anchor candidate spans to
     INDIVIDUAL transcript lines — and raw whisper segments are 2-6s, so every
-    candidate died at the ``min_clip_s`` rule. Feeding the prompt blocks that
-    are already >= the minimum makes "point at a line" produce a VALID span,
+    candidate died at the ``min_clip_s`` rule. Feeding the prompt pre-merged
+    blocks makes "point at block boundaries" produce a VALID span,
     deterministically, for every model tested. Block boundaries stay real
     timestamps (starts/ends of actual segments); the trailing remainder may be
     shorter than ``min_block_s``.
@@ -93,15 +168,33 @@ def build_discovery_prompt(
         f"return at most {rules.max_clips} candidates; spans must not overlap; "
         f"spans must lie within [0, {duration:.1f}] seconds; viral_score is in [0, 1]; "
         "reason is one short line.\n"
-        f"The transcript below is grouped into blocks of ~{rules.min_clip_s:.0f}-"
-        f"{rules.min_clip_s + 10:.0f}s. A candidate span is ONE block or 2-3 "
-        "CONSECUTIVE blocks that tell a self-contained MINI-STORY with a strong "
-        "hook and a payoff — use the block boundaries for start/end."
+        "NEVER select sponsor or ad content: blocks that promote a brand, product "
+        "or service, read a sponsor message ('sponsored by', 'thanks to X for "
+        "sponsoring'), or give promo codes / discount offers are INVALID — if ANY "
+        "part of a span touches sponsor content, the WHOLE span is INVALID. "
+        "FIRST fill sponsor_spans with every such ad span you find in the "
+        "transcript (empty list if none), THEN pick candidates that never "
+        "overlap them.\n"
+        f"The transcript below is grouped into blocks of ~{_BLOCK_S:.0f}-"
+        f"{_BLOCK_S + 8:.0f}s. A candidate span is NEVER a single block: it joins "
+        "2-4 CONSECUTIVE blocks (blocks are short, so one block alone is ALWAYS "
+        f"below the {rules.min_clip_s:.0f}s minimum — single-block candidates are "
+        "INVALID). Aim for 30-55s. The span tells ONE complete story: it STARTS "
+        "where the idea or hook begins (never mid-thought) and ENDS only after "
+        "the payoff/punchline lands — use the block boundaries for start/end."
     )
-    blocks = coalesce_segments(segments, min_block_s=rules.min_clip_s)
+    blocks = coalesce_segments(segments, min_block_s=_BLOCK_S)
     lines = "\n".join(f"[{s.start:.1f}-{s.end:.1f}] {s.text}" for s in blocks)
+    detected = detect_sponsor_spans(segments)
+    known_ads = (
+        "Known ad spans (already detected, candidates must NEVER overlap them): "
+        + ", ".join(f"[{a:.1f}-{b:.1f}]" for a, b in detected) + "\n"
+        if detected
+        else ""
+    )
     user = (
-        f"Title: {title}\nLanguage: {language}\nDuration: {duration:.1f}s\n\n"
+        f"Title: {title}\nLanguage: {language}\nDuration: {duration:.1f}s\n"
+        f"{known_ads}\n"
         f"Transcript:\n{lines}"
     )
     return [LlmMessage(role="system", content=system), LlmMessage(role="user", content=user)]
@@ -127,7 +220,17 @@ def validate_candidates(
     selection: ClipSelection, *, segments: Sequence[TranscriptSegment],
     movie_duration: float, rules: ClipRules,
 ) -> list[CandidateSpan]:
-    """Deterministic clamp -> trim/drop -> rank -> de-overlap -> cap -> excerpt."""
+    """Deterministic ad-drop -> clamp -> trim/drop -> rank -> de-overlap -> cap -> excerpt."""
+    # Ad exclusion is deterministic: the UNION of spans the model declared
+    # (SPONSOR-FIRST schema — often left empty) and our own CTA-anchor
+    # detection over the raw segments. Any candidate overlapping either is
+    # dropped HERE — the prompt-only ban was empirically ignored (real
+    # Shopify read: 2/8 spans overlapped the ad in both probe runs).
+    ad_spans = [
+        (max(0.0, s.start), min(movie_duration, s.end))
+        for s in selection.sponsor_spans
+        if math.isfinite(s.start) and math.isfinite(s.end) and s.end > s.start
+    ] + detect_sponsor_spans(segments)
     cleaned: list[tuple[float, float, float, str]] = []
     for c in selection.candidates:
         if not (math.isfinite(c.start) and math.isfinite(c.end) and math.isfinite(c.viral_score)):
@@ -136,6 +239,8 @@ def validate_candidates(
         end = min(movie_duration, c.end)
         if end <= start:
             continue
+        if any(start < ad_end and end > ad_start for ad_start, ad_end in ad_spans):
+            continue                                 # touches declared ad content -> DROP
         if end - start > rules.max_clip_s:
             end = start + rules.max_clip_s          # trim: keep the hook at the start
         if end - start < rules.min_clip_s:
