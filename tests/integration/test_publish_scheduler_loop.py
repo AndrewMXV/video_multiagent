@@ -58,6 +58,7 @@ async def _seed_clips(sf, tenant, n: int) -> list[str]:
                 id=cid, tenant_id=tenant.tenant_id, movie_id=_MOVIE,
                 start_time=float(i), end_time=float(i) + 30.0, duration=30.0,
                 status="approved", characters=[], hashtags=[], qa_reasons=[],
+                branded_key=f"renders/m/{cid}.branded.mp4", seo_title="Clip",
                 created_at=ts, updated_at=ts,
             ))
         await session.commit()
@@ -132,6 +133,62 @@ async def test_scheduler_stops_at_daily_cap(tmp_path) -> None:
     # A tick in the NEXT local day (after the PT reset) resets the count.
     clock.advance(timedelta(days=1))
     assert await sched.run_once() is True
+
+
+async def test_two_platforms_schedule_independently(tmp_path) -> None:
+    """Fan-out: one clip is enqueued to BOTH platforms (distinct keys), and a
+    per-platform cap on one does not block the other (increment 13)."""
+    _engine, sf, clock, queue = await _stack(tmp_path)
+    tenant = TenantContext(tenant_id=new_tenant_id())
+    ids = await _seed_clips(sf, tenant, 2)
+    yt = _scheduler(sf, queue, clock, tenant, platform="youtube", interval_min=0)
+    tt = _scheduler(sf, queue, clock, tenant, platform="tiktok", interval_min=0)
+
+    assert await yt.run_once() is True          # clip -> youtube
+    assert await tt.run_once() is True          # SAME oldest clip -> tiktok (independent)
+
+    from sqlalchemy import select
+
+    from vpipe.persistence.task_store import TaskORM
+    async with sf() as session:
+        keys = set((await session.execute(
+            select(TaskORM.idempotency_key).where(TaskORM.tenant_id == tenant.tenant_id)
+        )).scalars())
+    assert f"publish:youtube:{ids[0]}" in keys
+    assert f"publish:tiktok:{ids[0]}" in keys    # same clip, both platforms
+
+    # tiktok hits its cap (record a publication) -> tiktok stops, youtube unaffected
+    async with sf() as session:
+        session.add(PublicationORM(
+            id=uuid4(), tenant_id=tenant.tenant_id, clip_id=uuid4(),
+            platform="tiktok", external_id="x", status="published", published_at=_T0,
+        ))
+        await session.commit()
+    tt_capped = _scheduler(sf, queue, clock, tenant, platform="tiktok",
+                           daily_cap=1, interval_min=0)
+    assert await tt_capped.run_once() is False   # tiktok cap 1 reached
+    assert await yt.run_once() is True           # youtube still drains clip 2
+
+
+async def test_clip_published_to_one_platform_still_eligible_for_another(tmp_path) -> None:
+    _engine, sf, clock, queue = await _stack(tmp_path)
+    tenant = TenantContext(tenant_id=new_tenant_id())
+    ids = await _seed_clips(sf, tenant, 1)
+    # mark the only clip PUBLISHED (on youtube) with a publications row
+    async with sf() as session:
+        from vpipe.contexts.clips.infrastructure import ClipORM
+        clip = await session.get(ClipORM, __import__("uuid").UUID(ids[0]))
+        clip.status = "published"
+        session.add(PublicationORM(
+            id=uuid4(), tenant_id=tenant.tenant_id,
+            clip_id=__import__("uuid").UUID(ids[0]), platform="youtube",
+            external_id="yt1", status="published", published_at=_T0,
+        ))
+        await session.commit()
+    tt = _scheduler(sf, queue, clock, tenant, platform="tiktok", interval_min=0)
+    assert await tt.run_once() is True           # PUBLISHED clip still eligible for tiktok
+    yt = _scheduler(sf, queue, clock, tenant, platform="youtube", interval_min=0)
+    assert await yt.run_once() is False          # already published to youtube
 
 
 async def test_quota_defer_pauses_then_resumes(tmp_path) -> None:

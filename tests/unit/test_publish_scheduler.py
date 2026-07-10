@@ -83,8 +83,10 @@ def test_even_spread_interval_derives_from_window_and_cap() -> None:
     assert SchedulerConfig().interval() == timedelta(hours=14) / 6
 
 
-def test_build_config_maps_settings() -> None:
-    from vpipe.core.config import load_settings
+def test_build_config_maps_platform() -> None:
+    from vpipe.core.config import PlatformSettings
 
-    cfg = build_scheduler_config(load_settings("local"))
-    assert cfg.daily_cap == 6 and cfg.timezone == "America/Los_Angeles"
+    cfg = build_scheduler_config(
+        PlatformSettings(name="tiktok", provider="dryrun", daily_cap=10, interval_min=15)
+    )
+    assert cfg.platform == "tiktok" and cfg.daily_cap == 10 and cfg.interval_min == 15

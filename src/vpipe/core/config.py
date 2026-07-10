@@ -112,12 +112,37 @@ class LlmSettings(BaseModel):
 
 
 class PublisherSettings(BaseModel):
-    """Publishing provider selector plus YouTube-specific knobs."""
+    """Publishing provider selector plus YouTube-specific knobs.
 
-    provider: Literal["fake", "youtube"] = "fake"
+    Back-compat single-platform config: when ``Settings.platforms`` is unset,
+    ``resolve_platforms`` synthesizes one ``youtube`` platform from this section
+    + the scheduler knobs, so increment 11/12 behavior is unchanged.
+    """
+
+    provider: Literal["fake", "youtube", "dryrun"] = "fake"
     privacy_status: Literal["private", "unlisted", "public"] = "private"
     client_secret_path: str = ".secrets/client_secret.json"
     token_path: str = ".secrets/youtube_token.json"
+
+
+class PlatformSettings(BaseModel):
+    """One publish target: a named platform + its adapter + its own schedule.
+
+    ``name`` is the platform key stored in ``publications.platform`` and encoded
+    in the ``publish:{name}:{clip_id}`` task key. ``provider`` selects the
+    Publisher adapter. Each platform paces INDEPENDENTLY (own cap/window/tz),
+    per the user's decision (increment 13).
+    """
+
+    name: str
+    provider: Literal["fake", "youtube", "dryrun"] = "fake"
+    enabled: bool = True
+    privacy_status: Literal["private", "unlisted", "public"] = "private"
+    daily_cap: int = 6
+    window_start_hour: int = 9
+    window_end_hour: int = 23
+    timezone: str = "America/Los_Angeles"
+    interval_min: int | None = None
 
 
 class RenderSettings(BaseModel):
@@ -206,6 +231,9 @@ class Settings(BaseSettings):
     workers: WorkerRuntimeSettings = WorkerRuntimeSettings()
     scheduler: SchedulerSettings = SchedulerSettings()
     telegram: TelegramSettings = TelegramSettings()
+    # Multi-platform publish targets (increment 13). Empty -> one youtube
+    # platform is synthesized from `publisher` + `scheduler` (back-compat).
+    platforms: list[PlatformSettings] = Field(default_factory=list)
 
     @classmethod
     def settings_customise_sources(

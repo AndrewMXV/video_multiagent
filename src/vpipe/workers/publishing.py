@@ -21,12 +21,12 @@ from vpipe.contexts.clips.domain import Clip, ClipStatus
 from vpipe.core.errors import InvariantViolation
 from vpipe.core.ids import ClipId
 from vpipe.core.ports.plugins import ProviderKind
+from vpipe.core.ports.publisher import Publisher
 from vpipe.core.ports.storage import ObjectRef, StorageProvider
 from vpipe.core.ports.task_queue import LeasedTask
 from vpipe.core.worker import Worker, WorkerContext, WorkerResult
 
 _MEDIA_BUCKET = "media"
-_PLATFORM = "youtube"
 
 
 async def _download(storage: StorageProvider, ref: ObjectRef, path: Path) -> None:
@@ -37,27 +37,50 @@ async def _download(storage: StorageProvider, ref: ObjectRef, path: Path) -> Non
 
 
 class Publishing(Worker):
-    """Upload the clip's publishable bundle and mark it PUBLISHED."""
+    """Upload the clip's publishable bundle to the task's platform.
+
+    Multi-platform (increment 13): the target platform rides in the task
+    payload; the worker picks that platform's Publisher from an injected map,
+    gates idempotency on ``publications(clip, platform)`` (a clip already on
+    YouTube is still un-published on TikTok), and records the per-platform
+    publication. ``clip.status`` becomes "published to >=1 platform" — the
+    APPROVED->PUBLISHED transition fires on the FIRST platform only.
+    """
 
     task_type: ClassVar[str] = "publishing"
 
-    def __init__(self, *, privacy_status: str = "private") -> None:
+    def __init__(
+        self,
+        *,
+        publishers: dict[str, Publisher] | None = None,
+        privacy: dict[str, str] | None = None,
+        privacy_status: str = "private",
+    ) -> None:
+        # publishers: platform name -> adapter (composition injects the real
+        # map). None keeps the single-provider path for existing unit harnesses
+        # that resolve PUBLISHING via the resolver.
+        self._publishers = publishers
+        self._privacy = privacy or {}
         self._privacy_status = privacy_status
 
     async def handle(self, task: LeasedTask, ctx: WorkerContext) -> WorkerResult:
         clip_id = ClipId(task.entity_id)
+        platform = task.payload.get("platform", "youtube")
         clip: Clip | None = await ctx.uow.clips.get(clip_id)
         if clip is None:
             raise InvariantViolation(f"publishing: clip {clip_id} not found")
 
-        # Idempotency: an upload is paid quota — never repeat it on redelivery.
-        if clip.status is ClipStatus.PUBLISHED:
-            ctx.logger.info("publishing.skip_already_published", clip_id=str(clip_id))
+        # Per-platform idempotency: an upload is paid quota — never repeat it on
+        # redelivery, but a different platform is a separate publication.
+        if await ctx.uow.publications.exists(clip_id=clip.id, platform=platform):
+            ctx.logger.info(
+                "publishing.skip_already_published", clip_id=str(clip_id), platform=platform
+            )
             return WorkerResult()
 
-        if clip.status is not ClipStatus.APPROVED or not clip.branded_key:
+        if clip.status not in (ClipStatus.APPROVED, ClipStatus.PUBLISHED) or not clip.branded_key:
             raise InvariantViolation(
-                f"publishing: clip {clip_id} not approved (status={clip.status.value!r})"
+                f"publishing: clip {clip_id} not publishable (status={clip.status.value!r})"
             )
         if not clip.seo_title:
             raise InvariantViolation(f"publishing: clip {clip_id} has no metadata")
@@ -67,7 +90,11 @@ class Publishing(Worker):
             raise InvariantViolation(f"publishing: movie {clip.movie_id} not found")
 
         storage = ctx.resolver.resolve(ProviderKind.STORAGE)
-        publisher = ctx.resolver.resolve(ProviderKind.PUBLISHING)
+        publisher = (
+            self._publishers[platform] if self._publishers is not None
+            else ctx.resolver.resolve(ProviderKind.PUBLISHING)
+        )
+        privacy = self._privacy.get(platform, self._privacy_status)
 
         description = clip.seo_description or ""
         if clip.hashtags:
@@ -86,7 +113,7 @@ class Publishing(Worker):
                 title=clip.seo_title,
                 description=description,
                 tags=clip.hashtags,
-                privacy=self._privacy_status,
+                privacy=privacy,
                 language=movie.language,
             )
 
@@ -103,7 +130,7 @@ class Publishing(Worker):
                     entity_type="clip",
                     entity_id=str(clip.id),
                     event_type="publish.rejected",
-                    details={"platform": _PLATFORM, "video_id": result.video_id,
+                    details={"platform": platform, "video_id": result.video_id,
                              "reason": reason, "upload_status": result.upload_status},
                 )
                 ctx.logger.warning(
@@ -144,11 +171,16 @@ class Publishing(Worker):
                             hint="YouTube requires a verified account for custom thumbnails",
                         )
 
-        clip.mark_published(platform=_PLATFORM, video_id=result.video_id, url=result.url)
-        await ctx.uow.clips.update(clip)
+        # Per-platform publication is the source of truth. The clip's
+        # APPROVED->PUBLISHED transition fires only on the FIRST platform (its
+        # published_video_id/url record the primary platform); a later platform
+        # just adds its own publications row.
+        if clip.status is ClipStatus.APPROVED:
+            clip.mark_published(platform=platform, video_id=result.video_id, url=result.url)
+            await ctx.uow.clips.update(clip)
         await ctx.uow.publications.record_published(
             clip_id=clip.id,
-            platform=_PLATFORM,
+            platform=platform,
             external_id=result.video_id,
             published_at=ctx.clock.now(),
         )
@@ -156,9 +188,10 @@ class Publishing(Worker):
             entity_type="clip",
             entity_id=str(clip.id),
             event_type="publish.succeeded",
-            details={"platform": _PLATFORM, "video_id": result.video_id, "url": result.url},
+            details={"platform": platform, "video_id": result.video_id, "url": result.url},
         )
         ctx.logger.info(
-            "clip.published", clip_id=str(clip_id), video_id=result.video_id, url=result.url
+            "clip.published", clip_id=str(clip_id), platform=platform,
+            video_id=result.video_id, url=result.url,
         )
         return WorkerResult(events=clip.pull_events())

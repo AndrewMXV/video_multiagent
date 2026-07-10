@@ -54,6 +54,16 @@ class FakeMovieRepo:
 class FakePublicationsRepo:
     def __init__(self) -> None:
         self.records: list[dict] = []
+        self.seeded: set[tuple[str, str]] = set()   # (clip_id, platform) already published
+
+    def seed(self, clip_id, platform: str = "youtube") -> None:
+        self.seeded.add((str(clip_id), platform))
+
+    async def exists(self, *, clip_id, platform: str) -> bool:
+        return (str(clip_id), platform) in self.seeded or any(
+            str(r["clip_id"]) == str(clip_id) and r["platform"] == platform
+            for r in self.records
+        )
 
     async def record_published(self, **kw) -> None:
         self.records.append(kw)
@@ -199,12 +209,13 @@ async def test_publishing_uploads_bundle_and_records_history() -> None:
 
 
 async def test_publishing_idempotent_when_already_published() -> None:
+    """Per-platform idempotency: a publications row for (clip, platform) makes
+    the task a no-op — the quota is never re-spent (increment 13)."""
     movie = _movie(TenantId(str(uuid4())))
     clip = _approved_clip(movie)
-    clip.mark_published(platform="youtube", video_id="v11chars000", url="https://youtu.be/v")
-    clip.pull_events()
     publisher = FakePublisher(FakePublisherConfig())
     ctx = _ctx(clip, movie, publisher=publisher, storage=FakeStorage({}))
+    ctx.uow.publications.seed(clip.id, "youtube")     # already on youtube
 
     result = await Publishing().handle(_task_for(clip), ctx)
 
@@ -289,6 +300,40 @@ async def test_publishing_transient_error_propagates() -> None:
     with pytest.raises(RetryableError):
         await Publishing().handle(_task_for(clip), ctx)
     assert clip.status is ClipStatus.APPROVED
+
+
+def _task_for_platform(clip: Clip, platform: str) -> LeasedTask:
+    t = _task_for(clip)
+    return t.model_copy(update={"payload": {"platform": platform}})
+
+
+async def test_publishing_fans_out_to_a_second_platform() -> None:
+    """Increment 13: a clip already published to youtube is still publishable to
+    another platform — per-platform idempotency, record-only (no re-transition)."""
+    movie = _movie(TenantId(str(uuid4())))
+    clip = _approved_clip(movie)
+    yt, preview = FakePublisher(FakePublisherConfig()), FakePublisher(FakePublisherConfig())
+    publishers = {"youtube": yt, "preview": preview}
+    worker = Publishing(publishers=publishers, privacy={"youtube": "private", "preview": "public"})
+
+    # first platform: youtube — transitions APPROVED -> PUBLISHED
+    ctx1 = _ctx(clip, movie, publisher=yt, storage=_storage_for(clip))
+    await worker.handle(_task_for_platform(clip, "youtube"), ctx1)
+    assert clip.status is ClipStatus.PUBLISHED
+    assert yt.uploads and yt.uploads[0]["privacy"] == "private"
+
+    # second platform: preview — clip already PUBLISHED, still uploads + records
+    ctx2 = _ctx(clip, movie, publisher=preview, storage=_storage_for(clip))
+    await worker.handle(_task_for_platform(clip, "preview"), ctx2)
+    assert preview.uploads and preview.uploads[0]["privacy"] == "public"
+    (pub,) = ctx2.uow.publications.records
+    assert pub["platform"] == "preview"
+
+    # re-delivering the youtube task is a no-op (publication already exists)
+    ctx3 = _ctx(clip, movie, publisher=yt, storage=_storage_for(clip))
+    ctx3.uow.publications.seed(clip.id, "youtube")
+    await worker.handle(_task_for_platform(clip, "youtube"), ctx3)
+    assert ctx3.uow.publications.records == []
 
 
 async def test_publishing_requires_approved_clip() -> None:
