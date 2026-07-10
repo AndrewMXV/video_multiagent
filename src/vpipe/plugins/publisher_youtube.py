@@ -100,7 +100,14 @@ class YouTubePublisher(Publisher):
             raise InvariantViolation(
                 f"no YouTube token at {token_path} — run `vpipe youtube-auth` first"
             )
-        creds = Credentials.from_authorized_user_file(str(token_path), _SCOPES)
+        # Load the token with ITS OWN granted scopes (None), NOT the requested
+        # _SCOPES: forcing the expanded set (youtube.readonly added in inc 12)
+        # onto a token granted only youtube.upload makes refresh fail with
+        # `invalid_scope`. A fresh `vpipe youtube-auth` grants the full _SCOPES;
+        # an older upload-only token still refreshes + uploads (only /stats
+        # degrades until re-auth). Real-run regression, found on the first
+        # public publish.
+        creds = Credentials.from_authorized_user_file(str(token_path))
         if creds.expired and creds.refresh_token:
             try:
                 creds.refresh(Request())
