@@ -13,6 +13,7 @@ from vpipe.core.ports.publisher import Publisher, PublishResult
 
 class FakePublisherConfig(BaseModel):
     thumbnail_accepted: bool = True  # False simulates an unverified account
+    reject_reason: str | None = None  # non-None simulates a rejected upload (copyright/…)
 
 
 class FakePublisher(Publisher):
@@ -32,7 +33,12 @@ class FakePublisher(Publisher):
             "tags": list(tags), "privacy": privacy, "language": language,
             "video_id": video_id,
         })
-        return PublishResult(video_id=video_id, url=f"https://youtu.be/{video_id}")
+        return PublishResult(
+            video_id=video_id,
+            url=f"https://youtu.be/{video_id}",
+            upload_status="rejected" if self._config.reject_reason else "uploaded",
+            rejection_reason=self._config.reject_reason,
+        )
 
     async def set_thumbnail(self, video_id: str, thumbnail: Path) -> bool:
         self.thumbnails.append((video_id, str(thumbnail)))

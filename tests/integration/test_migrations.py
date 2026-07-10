@@ -22,6 +22,7 @@ CORE_TABLES = {
     "transcripts",
     "compliance_events",  # alive since inc 8 (QA audit trail)
     "publications",  # alive since inc 9 (publish history)
+    "notifications",  # alive since inc 12 (bot push dedupe ledger)
 }
 STUB_TABLES = {"channels", "analytics"}
 
@@ -113,6 +114,7 @@ def test_migration_columns_match_orm_metadata(tmp_path):
     import vpipe.contexts.clips.infrastructure  # noqa: F401
     import vpipe.contexts.compliance.infrastructure  # noqa: F401
     import vpipe.contexts.publishing.infrastructure  # noqa: F401
+    import vpipe.persistence.notifications  # noqa: F401
     import vpipe.persistence.outbox  # noqa: F401
     import vpipe.persistence.task_store  # noqa: F401
     import vpipe.persistence.workflow_store  # noqa: F401

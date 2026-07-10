@@ -150,6 +150,20 @@ class WorkerRuntimeSettings(BaseModel):
     handle_timeout_s: float = 900.0
 
 
+class TelegramSettings(BaseModel):
+    """Telegram monitoring-bot knobs (increment 12).
+
+    OFF by default: it needs a real bot token + chat, so it is opted into
+    (``VPIPE_TELEGRAM__ENABLED=true``). When off, ``run-all`` never starts the
+    bot and no notifier is built.
+    """
+
+    enabled: bool = False
+    token: str | None = None
+    chat_id: str | None = None
+    poll_s: float = 5.0
+
+
 class SchedulerSettings(BaseModel):
     """Autonomous publish-scheduler knobs (increment 11; user decisions).
 
@@ -191,6 +205,7 @@ class Settings(BaseSettings):
     clip_rules: ClipRulesSettings = ClipRulesSettings()
     workers: WorkerRuntimeSettings = WorkerRuntimeSettings()
     scheduler: SchedulerSettings = SchedulerSettings()
+    telegram: TelegramSettings = TelegramSettings()
 
     @classmethod
     def settings_customise_sources(

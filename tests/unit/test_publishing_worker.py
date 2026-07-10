@@ -224,6 +224,25 @@ async def test_publishing_thumbnail_refusal_still_publishes() -> None:
     assert publisher.thumbnails                       # it was attempted
 
 
+async def test_publishing_rejected_upload_records_and_does_not_publish() -> None:
+    """Increment 12: a rejected upload (copyright/…) made a video id but no
+    publishable video — record compliance publish.rejected, ACK (no retry),
+    and never mark_published; the clip keeps its task so it isn't re-enqueued."""
+    movie = _movie(TenantId(str(uuid4())))
+    clip = _approved_clip(movie)
+    publisher = FakePublisher(FakePublisherConfig(reject_reason="copyright"))
+    ctx = _ctx(clip, movie, publisher=publisher, storage=_storage_for(clip))
+
+    await Publishing().handle(_task_for(clip), ctx)
+
+    assert clip.status is ClipStatus.APPROVED          # NOT published
+    assert ctx.uow.publications.records == []          # no publish history
+    (comp,) = ctx.uow.compliance.records
+    assert comp["event_type"] == "publish.rejected"
+    assert comp["details"]["reason"] == "copyright"
+    assert not publisher.thumbnails                     # rejected before thumbnail
+
+
 class _ThumbnailExplodingPublisher(FakePublisher):
     """Upload succeeds; set_thumbnail raises like the real-run incident did."""
 

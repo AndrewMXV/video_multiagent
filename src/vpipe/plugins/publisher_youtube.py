@@ -29,7 +29,14 @@ from vpipe.core.scheduling import next_youtube_quota_reset
 
 _logger = get_logger(__name__)
 
-_SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
+# youtube.upload alone CANNOT read videos.list statistics/status (probed: 403
+# "insufficient authentication scopes") — youtube.readonly is required for the
+# bot's live-stats button (increment 12). Both are requested so one
+# `vpipe youtube-auth` grants upload + read.
+_SCOPES = [
+    "https://www.googleapis.com/auth/youtube.upload",
+    "https://www.googleapis.com/auth/youtube.readonly",
+]
 _QUOTA_REASONS = {"quotaExceeded", "dailyLimitExceeded", "uploadLimitExceeded"}
 # Unverified-account thumbnail refusal: ANY of these fragments marks the error
 # as a benign platform refusal (return False), not a failure. Real-run lesson:
@@ -140,13 +147,56 @@ class YouTubePublisher(Publisher):
             response = None
             while response is None:
                 _status, response = request.next_chunk()
-            return str(response["id"])
+            return response
 
         try:
-            video_id = await asyncio.to_thread(_upload)
+            response = await asyncio.to_thread(_upload)
         except Exception as exc:
             raise self._map_error(exc, "upload") from exc
-        return PublishResult(video_id=video_id, url=f"https://youtu.be/{video_id}")
+        status = response.get("status", {}) if isinstance(response, dict) else {}
+        video_id = str(response["id"])
+        return PublishResult(
+            video_id=video_id,
+            url=f"https://youtu.be/{video_id}",
+            upload_status=status.get("uploadStatus"),
+            rejection_reason=status.get("rejectionReason"),
+        )
+
+    async def video_stats(self, video_ids: list[str]) -> dict[str, dict]:
+        """Live metrics + status for ``video_ids`` via videos.list.
+
+        Needs the ``youtube.readonly`` scope; a 403-insufficient-scope is
+        surfaced as an InvariantViolation with a re-auth hint (the bot shows it).
+        """
+        if not video_ids:
+            return {}
+        service = await self._service_handle()
+
+        def _list() -> dict:
+            return service.videos().list(
+                part="statistics,status,snippet", id=",".join(video_ids)
+            ).execute()
+
+        try:
+            resp = await asyncio.to_thread(_list)
+        except Exception as exc:  # noqa: BLE001 - classified below
+            if "insufficient" in str(exc).lower() or "scope" in str(exc).lower():
+                raise InvariantViolation(
+                    "youtube stats: token lacks youtube.readonly — re-run "
+                    "`vpipe youtube-auth` to enable live stats"
+                ) from exc
+            raise self._map_error(exc, "stats") from exc
+        out: dict[str, dict] = {}
+        for item in resp.get("items", []):
+            st = item.get("statistics", {})
+            out[item["id"]] = {
+                "views": int(st.get("viewCount", 0)),
+                "likes": int(st.get("likeCount", 0)),
+                "comments": int(st.get("commentCount", 0)),
+                "upload_status": item.get("status", {}).get("uploadStatus"),
+                "title": item.get("snippet", {}).get("title"),
+            }
+        return out
 
     async def set_thumbnail(self, video_id: str, thumbnail: Path) -> bool:
         service = await self._service_handle()

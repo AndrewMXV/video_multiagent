@@ -15,10 +15,19 @@ from pathlib import Path
 
 @dataclass(frozen=True, slots=True)
 class PublishResult:
-    """The platform's handle for an uploaded video."""
+    """The platform's handle for an uploaded video.
+
+    ``upload_status``/``rejection_reason`` carry the platform's post-upload
+    verdict (YouTube ``status.uploadStatus`` / ``status.rejectionReason``): a
+    ``rejected`` upload (copyright/duplicate/inappropriate) produced a video id
+    but no publishable video — the worker records it and never marks it
+    published (increment 12).
+    """
 
     video_id: str
     url: str
+    upload_status: str | None = None
+    rejection_reason: str | None = None
 
 
 class Publisher(ABC):

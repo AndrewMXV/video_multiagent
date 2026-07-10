@@ -209,7 +209,21 @@ vpipe run-worker metadata            # SEO metadata (LLM) + cover thumbnail, emi
 vpipe run-worker qa                  # publish gate: tech checks + moderation, emits clip.checked
 vpipe run-worker publishing          # uploads APPROVED clips to YouTube (enqueued by `vpipe publish`)
 vpipe run-scheduler                  # autonomous publish scheduler: paces uploads under the daily quota
+vpipe run-bot                        # Telegram monitoring bot: pushes events + answers /stats, /summary
 ```
+
+> **Monitoring bot (increment 12).** `vpipe run-bot` (folded into `run-all` when
+> `VPIPE_TELEGRAM__ENABLED=true`, with `__TOKEN` + `__CHAT_ID`) pushes monitoring
+> events to Telegram and answers stat queries. Push is stateless: each tick it
+> scans the persisted trail — new publications (published), dead-lettered tasks
+> (DLQ), quota-deferred publish tasks (quota exhausted), and `publish.rejected`
+> compliance events (strike / rejected upload) — and sends each exactly once via
+> a `notifications` dedupe ledger. `/summary` reports today's counts; `/stats`
+> shows live YouTube metrics (views/likes/comments) via `videos.list` — which
+> needs the `youtube.readonly` scope, so re-run `vpipe youtube-auth` once (the
+> scope set expanded in increment 12) to enable it. OFF by default; with no
+> token it runs a no-op fake notifier. httpx honors the env proxy directly (no
+> pysocks, unlike the youtube client).
 
 > **Autonomous scheduler (increment 11).** `vpipe run-scheduler` (also folded
 > into `run-all` when `VPIPE_SCHEDULER__ENABLED=true`) continuously enqueues

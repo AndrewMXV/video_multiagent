@@ -90,6 +90,28 @@ class Publishing(Worker):
                 language=movie.language,
             )
 
+            # REJECTED upload (copyright/duplicate/inappropriate): the platform
+            # made a video id but no publishable video. Record it for the
+            # monitoring bot, ACK the task (never retry — a copyright rejection
+            # would just re-reject), and do NOT mark_published. The clip keeps
+            # its (SUCCEEDED) task so the scheduler won't re-enqueue it.
+            if (result.rejection_reason
+                    or (result.upload_status and result.upload_status != "processed"
+                        and result.upload_status != "uploaded")):
+                reason = result.rejection_reason or result.upload_status or "rejected"
+                await ctx.uow.compliance.record(
+                    entity_type="clip",
+                    entity_id=str(clip.id),
+                    event_type="publish.rejected",
+                    details={"platform": _PLATFORM, "video_id": result.video_id,
+                             "reason": reason, "upload_status": result.upload_status},
+                )
+                ctx.logger.warning(
+                    "publishing.rejected", clip_id=str(clip_id),
+                    video_id=result.video_id, reason=reason,
+                )
+                return WorkerResult()
+
             # POST-UPLOAD INVARIANT: the upload above spent real quota and the
             # video EXISTS on the platform — from here on, NOTHING cosmetic may
             # fail the task (a retry/DLQ here re-uploads a duplicate). Real-run

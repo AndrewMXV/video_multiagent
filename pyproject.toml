@@ -46,6 +46,11 @@ youtube = [
     # proxied network uploads then fail with DNS errors (real-run lesson).
     "pysocks>=1.7",
 ]
+# Telegram monitoring bot (notifier_telegram + `vpipe run-bot`). Lazy import;
+# httpx honors the env proxy directly (no pysocks needed, unlike youtube).
+telegram = [
+    "httpx>=0.27",
+]
 
 [project.scripts]
 vpipe = "vpipe.interfaces.cli:app"

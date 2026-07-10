@@ -31,6 +31,7 @@ from vpipe.core.ports.plugins import ProviderKind
 from vpipe.core.ports.storage import ObjectRef
 from vpipe.core.runner import RetryPolicy, WorkerRunner
 from vpipe.core.tenancy import TenantContext
+from vpipe.workers.monitor_bot import MonitorBot, build_monitor_config, build_notifier
 from vpipe.workers.publish_scheduler import PublishScheduler, build_scheduler_config
 
 _MEDIA_BUCKET = "media"
@@ -216,9 +217,21 @@ def run_all(poll: float = 1.0) -> None:
                     logger=get_logger("vpipe.worker.publish_scheduler"),
                 )
                 loops.append(scheduler.run_forever())
+            # Arm the monitoring bot's push loop when enabled (default off). The
+            # notifier is Telegram when configured, else a no-op fake.
+            if settings.telegram.enabled:
+                bot = MonitorBot(
+                    session_factory=container.session_factory,
+                    notifier=build_notifier(settings),
+                    clock=SystemClock(),
+                    tenant=tenant_ctx,
+                    config=build_monitor_config(settings),
+                    logger=get_logger("vpipe.worker.monitor_bot"),
+                )
+                loops.append(bot.run_forever())
             _logger.info(
                 "run_all.started", workers=sorted(registry), poll_s=poll,
-                scheduler=settings.scheduler.enabled,
+                scheduler=settings.scheduler.enabled, telegram=settings.telegram.enabled,
             )
             await asyncio.gather(*loops)
         finally:
@@ -253,6 +266,50 @@ def run_scheduler() -> None:
                 logger=get_logger("vpipe.worker.publish_scheduler"),
             )
             await scheduler.run_forever()
+        finally:
+            await stack.aclose()
+
+    asyncio.run(_run())
+
+
+@app.command("run-bot")
+def run_bot() -> None:
+    """Run ONLY the Telegram monitoring bot's push loop (events -> chat).
+
+    Folded into ``run-all`` when ``VPIPE_TELEGRAM__ENABLED=true``. With no token
+    configured it uses a no-op fake notifier (useful to smoke-test the loop).
+    """
+    configure_logging(json=True)
+
+    async def _run() -> None:
+        settings = load_settings()
+        container, stack = await build_container(settings)
+        try:
+            async with container.session_factory() as session:
+                tenant = await seed_default_tenant(session)
+                await session.commit()
+            tenant_ctx = TenantContext(tenant_id=TenantId(str(tenant.id)))
+            bot = MonitorBot(
+                session_factory=container.session_factory,
+                notifier=build_notifier(settings),
+                clock=SystemClock(),
+                tenant=tenant_ctx,
+                config=build_monitor_config(settings),
+                logger=get_logger("vpipe.worker.monitor_bot"),
+            )
+            loops = [bot.run_forever()]
+            # Pull side (commands + buttons) needs a real Telegram token; add it
+            # when configured. Stats resolve the publisher for live metrics.
+            tg = settings.telegram
+            if tg.enabled and tg.token and tg.chat_id:
+                from vpipe.plugins.notifier_telegram import TelegramClient, TelegramConfig
+
+                client = TelegramClient(TelegramConfig(token=tg.token, chat_id=tg.chat_id))
+                publisher = container.resolver_factory(tenant_ctx).resolve(
+                    ProviderKind.PUBLISHING
+                )
+                loops.append(bot.serve_commands(client, publisher.video_stats))
+            await asyncio.gather(*loops)
         finally:
             await stack.aclose()
 
