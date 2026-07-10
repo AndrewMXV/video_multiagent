@@ -33,7 +33,13 @@ class AudioStats:
 
 @dataclass(frozen=True, slots=True)
 class RenderProfile:
-    """Fixed Shorts baseline; becomes per-channel config in a later increment."""
+    """Fixed Shorts baseline; becomes per-channel config in a later increment.
+
+    ``mirror`` flips the composed frame horizontally (anti-Content-ID); it
+    runs in the RENDER stage — before subtitle/logo burn-in — so OUR text is
+    never mirrored. ``sharpen`` is the light unsharp+contrast "HQ" look. Both
+    graphs verified empirically at design time (increment 10 pre-checks).
+    """
 
     width: int = 1080
     height: int = 1920
@@ -42,6 +48,8 @@ class RenderProfile:
     crf: int = 23
     preset: str = "veryfast"
     faststart: bool = True
+    mirror: bool = True
+    sharpen: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,3 +118,17 @@ class VideoProcessor(ABC):
         self, src: Path, dst: Path, *, logo: Path, profile: BrandProfile
     ) -> None:
         """Re-encode ``src`` with the image at ``logo`` watermarked on top, writing ``dst``."""
+
+    @abstractmethod
+    async def mix_music(
+        self, src: Path, dst: Path, *, music: Path, music_gain_db: float, duck: bool
+    ) -> None:
+        """Mix the ``music`` file under ``src``'s speech into ``dst``.
+
+        The music enters at ``music_gain_db``; with ``duck`` it is sidechain-
+        compressed by the speech so it recedes while someone talks and swells
+        in pauses (~-12 dB under dense speech, verified empirically). A short
+        track loops to cover the clip; a long one is trimmed. Video stream is
+        stream-copied — this is an audio-only pass. When ``src`` has NO audio
+        track, the music alone becomes the output audio at the bed level.
+        """

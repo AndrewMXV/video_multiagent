@@ -47,6 +47,15 @@ async def storage_contract_tests(make_provider: Callable[[], StorageProvider]) -
     url = await provider.presign_get(ref, expires_s=60)
     assert isinstance(url, str) and url
 
+    # --- list_keys: string-prefix semantics, sorted, full keys ---
+    await provider.put(ObjectRef(bucket="media", key="assets/music/b.mp3"), b"x")
+    await provider.put(ObjectRef(bucket="media", key="assets/music/a.mp3"), b"x")
+    await provider.put(ObjectRef(bucket="media", key="assets/logo.png"), b"x")
+    listed = await provider.list_keys("media", prefix="assets/music/")
+    assert listed == ["assets/music/a.mp3", "assets/music/b.mp3"]
+    assert await provider.list_keys("media", prefix="assets/nothing/") == []
+    assert await provider.list_keys("empty-bucket", prefix="") == []
+
     # --- delete removes the object ---
     await provider.delete(ref)
     assert await provider.exists(ref) is False

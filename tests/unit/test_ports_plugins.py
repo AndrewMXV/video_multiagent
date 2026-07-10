@@ -71,7 +71,7 @@ def test_storage_provider_abstract_method_set() -> None:
     from vpipe.core.ports.storage import StorageProvider
 
     assert StorageProvider.__abstractmethods__ == frozenset(
-        {"put", "get", "stat", "exists", "delete", "presign_get"}
+        {"put", "get", "stat", "exists", "delete", "presign_get", "list_keys"}
     )
 
 

@@ -40,6 +40,25 @@ _BLURPAD = (
     "[0:v]scale={w}:{h}:force_original_aspect_ratio=decrease[fg];"
     "[bg][fg]overlay=(W-w)/2:(H-h)/2"
 )
+# Post-processing appended AFTER the blur-pad compose (increment 10, both
+# verified empirically on the real video at design time): hflip mirrors the
+# COMPOSED frame; the light unsharp+eq "HQ look" crisps it without artifacts.
+_MIRROR = ",hflip"
+_SHARPEN = ",unsharp=5:5:0.8:5:5:0.0,eq=contrast=1.06:saturation=1.15"
+
+# Music bed under speech (increment 10). Ducked variant: music enters at the
+# configured gain and is sidechain-compressed BY the speech, so it recedes
+# while someone talks (~-12 dB under dense speech, measured) and swells in
+# pauses; duration=first trims a long track, -stream_loop -1 loops a short one.
+_MUSIC_DUCKED = (
+    "[1:a]volume={gain:.1f}dB[m];"
+    "[m][0:a]sidechaincompress=threshold=0.02:ratio=12:attack=25:release=350[duck];"
+    "[0:a][duck]amix=inputs=2:duration=first:normalize=0[aout]"
+)
+_MUSIC_PLAIN = (
+    "[1:a]volume={gain:.1f}dB[m];"
+    "[0:a][m]amix=inputs=2:duration=first:normalize=0[aout]"
+)
 
 _LOGO_OVERLAY = (
     "[1:v]scale={w}:-1,format=rgba,colorchannelmixer=aa={aa:.2f}[logo];"
@@ -143,13 +162,23 @@ class FfmpegVideoProcessor(VideoProcessor):
                 f"{stderr.decode(errors='replace')}"
             )
 
+    @staticmethod
+    def _render_filter(profile: RenderProfile) -> str:
+        """The full render graph: blur-pad compose + optional mirror/HQ tail."""
+        graph = _BLURPAD.format(w=profile.width, h=profile.height)
+        if profile.mirror:
+            graph += _MIRROR
+        if profile.sharpen:
+            graph += _SHARPEN
+        return graph
+
     async def render_clip(
         self, src: Path, dst: Path, *, start: float, end: float, profile: RenderProfile
     ) -> None:
         info = await self.probe(src)
         argv = [
             "ffmpeg", "-y", "-ss", f"{start:.3f}", "-to", f"{end:.3f}", "-i", str(src),
-            "-filter_complex", _BLURPAD.format(w=profile.width, h=profile.height),
+            "-filter_complex", self._render_filter(profile),
             "-c:v", profile.video_codec, "-crf", str(profile.crf), "-preset", profile.preset,
         ]
         if info.has_audio:
@@ -269,6 +298,32 @@ class FfmpegVideoProcessor(VideoProcessor):
         if code != 0:
             raise RuntimeError(
                 f"ffmpeg exited {code} overlaying logo onto {src}: "
+                f"{stderr.decode(errors='replace')}"
+            )
+
+    async def mix_music(
+        self, src: Path, dst: Path, *, music: Path, music_gain_db: float, duck: bool
+    ) -> None:
+        # Audio-only pass: the video stream is COPIED (cheap). Probe first —
+        # a src without an audio track has no [0:a] pad to reference, so the
+        # music alone becomes the output audio at the bed level (increment-4
+        # lesson: never assume an audio stream exists).
+        info = await self.probe(src)
+        if info.has_audio:
+            graph = (_MUSIC_DUCKED if duck else _MUSIC_PLAIN).format(gain=music_gain_db)
+        else:
+            graph = f"[1:a]volume={music_gain_db:.1f}dB[aout]"
+        argv = [
+            "ffmpeg", "-y", "-i", str(src), "-stream_loop", "-1", "-i", str(music),
+            "-filter_complex", graph,
+            "-map", "0:v", "-map", "[aout]",
+            "-c:v", "copy", "-c:a", "aac", "-shortest",
+            "-movflags", "+faststart", str(dst),
+        ]
+        code, _stdout, stderr = await _run_subprocess(argv, timeout_s=self._render_timeout_s)
+        if code != 0:
+            raise RuntimeError(
+                f"ffmpeg exited {code} mixing music into {src}: "
                 f"{stderr.decode(errors='replace')}"
             )
 

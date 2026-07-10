@@ -139,6 +139,9 @@ class _FakeStorageWithObjects:
             return self.logo_exists
         return ref.key in self._objects
 
+    async def list_keys(self, bucket: str, *, prefix: str) -> list[str]:
+        return sorted(k for k in self._objects if k.startswith(prefix))
+
 
 class _TransientVideo:
     """Simulates a transient provider failure (e.g. ffmpeg worker overload)."""
@@ -293,6 +296,94 @@ async def test_branding_copy_through_when_no_logo() -> None:
     assert clip.status is ClipStatus.BRANDED
     branded_events = [e for e, _ in result.events if e.event_type == "clip.branded"]
     assert len(branded_events) == 1
+
+
+_TRACK_KEY = "assets/music/beat.mp3"
+
+
+async def test_branding_mixes_music_over_the_logo_output() -> None:
+    """Increment 10: with a seeded track the final artifact is the MUSIC pass
+    over the LOGO pass (fake bytes prove both the order and the exact track)."""
+    movie = _movie(TenantId(str(uuid4())))
+    clip = _subtitled_clip(movie)
+    storage = _FakeStorageWithObjects(
+        {
+            clip.subtitled_key: _SUBTITLED_BYTES,
+            _LOGO_KEY: _LOGO_BYTES,
+            _TRACK_KEY: b"FAKE-MP3-BYTES",
+        },
+        logo_exists=True,
+    )
+    ctx = _fake_ctx(clip, video=FakeVideoProcessor(), storage=storage)
+
+    await Branding().handle(_task_for(clip), ctx)
+
+    key = f"renders/{clip.id}.branded.mp4"
+    _ref, put_bytes = next((r, b) for r, b in storage.put_calls if r.key == key)
+    logo_digest = hashlib.sha1(_LOGO_BYTES).hexdigest()[:8].encode()
+    logo_out = b"FAKE-BRAND-" + logo_digest + b"-" + _SUBTITLED_BYTES[:16]
+    track_digest = hashlib.sha1(b"beat.mp3").hexdigest()[:8].encode()
+    assert put_bytes == b"FAKE-MUSIC-" + track_digest + b"-" + logo_out[:16]
+    assert clip.status is ClipStatus.BRANDED
+
+
+async def test_branding_music_pick_is_deterministic_across_retries() -> None:
+    """Same clip id + same library -> same track -> identical output bytes,
+    no matter how often the task is re-run (user decision: retry-safe pick)."""
+    movie = _movie(TenantId(str(uuid4())))
+    tracks = {f"assets/music/{n}.mp3": b"x" for n in ("a", "b", "c", "d", "e")}
+    clip = _subtitled_clip(movie)
+    key = f"renders/{clip.id}.branded.mp4"
+
+    outs: list[bytes] = []
+    for _ in range(2):
+        storage = _FakeStorageWithObjects(
+            {clip.subtitled_key: _SUBTITLED_BYTES, **tracks}, logo_exists=False
+        )
+        ctx = _fake_ctx(clip, video=FakeVideoProcessor(), storage=storage)
+        clip.status = ClipStatus.SUBTITLED   # undo the previous run's transition
+        await Branding().handle(_task_for(clip), ctx)
+        outs.append(next(b for r, b in storage.put_calls if r.key == key))
+
+    assert outs[0].startswith(b"FAKE-MUSIC-")
+    assert outs[0] == outs[1]
+
+
+async def test_branding_music_disabled_skips_the_mix() -> None:
+    movie = _movie(TenantId(str(uuid4())))
+    clip = _subtitled_clip(movie)
+    storage = _FakeStorageWithObjects(
+        {clip.subtitled_key: _SUBTITLED_BYTES, _TRACK_KEY: b"FAKE-MP3-BYTES"},
+        logo_exists=False,
+    )
+    ctx = _fake_ctx(clip, video=FakeVideoProcessor(), storage=storage)
+
+    await Branding(music=False).handle(_task_for(clip), ctx)
+
+    key = f"renders/{clip.id}.branded.mp4"
+    _ref, put_bytes = next((r, b) for r, b in storage.put_calls if r.key == key)
+    assert put_bytes == _SUBTITLED_BYTES         # no music pass, no logo -> verbatim
+
+
+async def test_branding_music_absent_warns_and_passes_through() -> None:
+    movie = _movie(TenantId(str(uuid4())))
+    clip = _subtitled_clip(movie)
+    storage = _FakeStorageWithObjects(
+        {clip.subtitled_key: _SUBTITLED_BYTES}, logo_exists=False
+    )
+    ctx = _fake_ctx(clip, video=FakeVideoProcessor(), storage=storage)
+
+    with structlog.testing.capture_logs() as logs:
+        await Branding().handle(_task_for(clip), ctx)
+
+    warnings = [
+        log for log in logs
+        if log.get("event") == "branding.music_absent" and log.get("log_level") == "warning"
+    ]
+    assert len(warnings) == 1
+    key = f"renders/{clip.id}.branded.mp4"
+    _ref, put_bytes = next((r, b) for r, b in storage.put_calls if r.key == key)
+    assert put_bytes == _SUBTITLED_BYTES
 
 
 async def test_branding_idempotent_when_already_branded() -> None:

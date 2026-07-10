@@ -1,19 +1,26 @@
-"""Branding worker: watermark the tenant's logo onto the subtitled clip.
+"""Branding worker: logo watermark + background-music mix — the "final look".
 
 Reloads the clip, downloads the subtitled render from tenant-scoped storage,
-and branches on ``storage.exists(logo_ref)``: when the tenant's logo asset is
-present at ``assets/logo.png`` the worker overlays it (top-right,
-semi-transparent) via the VIDEO port; when absent, the subtitled bytes are
-republished unchanged at the ``.branded.mp4`` key and the VIDEO provider is
-never invoked. Either way the clip is marked BRANDED, completing the pipeline.
+and applies up to two passes:
+
+1. LOGO — branches on ``storage.exists(logo_ref)``: present at
+   ``assets/logo.png`` -> overlay (top-right, semi-transparent) via the VIDEO
+   port; absent -> pass through with a ``branding.logo_absent`` warning.
+2. MUSIC (increment 10) — lists ``assets/music/``; a track is picked
+   DETERMINISTICALLY from the clip id (retry-safe) and mixed under the speech
+   with sidechain ducking (audio-only pass, video stream copied). No tracks ->
+   ``branding.music_absent`` warning, same pass-through pattern as the logo.
+
+Either way ONE ``.branded.mp4`` artifact is written and the clip is marked
+BRANDED, completing the presentation pipeline.
 
 Idempotent: a redelivered task that finds the clip already BRANDED is a pure
 no-op -- it never resolves or invokes the STORAGE/VIDEO providers again, so
-retries never re-overlay. The ``exists()`` probe is NOT wrapped in try/except:
-a transient storage fault must propagate, not silently fall through to
-copy-through. Transient provider failures (``RetryableError``) from the probe
-or the overlay are NOT caught here; they propagate so the ``WorkerRunner`` can
-back off and retry.
+retries never re-overlay. The ``exists()``/``list_keys()`` probes are NOT
+wrapped in try/except: a transient storage fault must propagate, not silently
+fall through to pass-through. Transient provider failures (``RetryableError``)
+are NOT caught here; they propagate so the ``WorkerRunner`` can back off and
+retry.
 """
 from __future__ import annotations
 
@@ -22,6 +29,7 @@ from pathlib import Path
 from typing import ClassVar
 
 from vpipe.contexts.clips.domain import Clip, ClipStatus
+from vpipe.contexts.clips.music import pick_music_track
 from vpipe.core.errors import InvariantViolation
 from vpipe.core.ids import ClipId
 from vpipe.core.ports.plugins import ProviderKind
@@ -31,6 +39,7 @@ from vpipe.core.ports.video import BrandProfile
 from vpipe.core.worker import Worker, WorkerContext, WorkerResult
 
 _MEDIA_BUCKET = "media"
+_MUSIC_PREFIX = "assets/music/"
 
 
 async def _download(storage: StorageProvider, ref: ObjectRef, path: Path) -> None:
@@ -41,9 +50,13 @@ async def _download(storage: StorageProvider, ref: ObjectRef, path: Path) -> Non
 
 
 class Branding(Worker):
-    """Reload the clip, watermark its logo (or copy through), and mark it branded."""
+    """Reload the clip, apply logo + music (or pass through), mark it branded."""
 
     task_type: ClassVar[str] = "branding"
+
+    def __init__(self, *, music: bool = True, music_gain_db: float = -12.0) -> None:
+        self._music = music
+        self._music_gain_db = music_gain_db
 
     async def handle(self, task: LeasedTask, ctx: WorkerContext) -> WorkerResult:
         clip_id = ClipId(task.entity_id)
@@ -77,24 +90,53 @@ class Branding(Worker):
 
             profile = BrandProfile()
             logo_ref = ObjectRef(bucket=_MEDIA_BUCKET, key=profile.logo_key)
+            current = subtitled
             # NOT wrapped in try/except: a transient storage fault must
-            # propagate, not fall through to copy-through.
+            # propagate, not fall through to pass-through.
             if await storage.exists(logo_ref):
                 logo_path = Path(td) / "logo.png"
                 await _download(storage, logo_ref, logo_path)
-                out = Path(td) / "out.mp4"
+                out = Path(td) / "logo_out.mp4"
                 video = ctx.resolver.resolve(ProviderKind.VIDEO)
                 # may raise RetryableError
-                await video.overlay_logo(subtitled, out, logo=logo_path, profile=profile)
-                await storage.put(ref, out.read_bytes(), content_type="video/mp4")
+                await video.overlay_logo(current, out, logo=logo_path, profile=profile)
+                current = out
             else:
-                # No logo configured for the tenant: republish unchanged.
-                await storage.put(ref, subtitled.read_bytes(), content_type="video/mp4")
+                # No logo configured for the tenant: pass through unchanged.
                 ctx.logger.warning(
                     "branding.logo_absent",
                     tenant_id=str(ctx.tenant.tenant_id),
                     clip_id=str(clip_id),
                 )
+
+            if self._music:
+                tracks = await storage.list_keys(_MEDIA_BUCKET, prefix=_MUSIC_PREFIX)
+                track_key = pick_music_track(str(clip_id), tracks)
+                if track_key is None:
+                    ctx.logger.warning(
+                        "branding.music_absent",
+                        tenant_id=str(ctx.tenant.tenant_id),
+                        clip_id=str(clip_id),
+                        hint=f"drop no-copyright files under {_MUSIC_PREFIX}",
+                    )
+                else:
+                    music_path = Path(td) / Path(track_key).name
+                    await _download(
+                        storage, ObjectRef(bucket=_MEDIA_BUCKET, key=track_key), music_path
+                    )
+                    mixed = Path(td) / "music_out.mp4"
+                    video = ctx.resolver.resolve(ProviderKind.VIDEO)
+                    # may raise RetryableError
+                    await video.mix_music(
+                        current, mixed, music=music_path,
+                        music_gain_db=self._music_gain_db, duck=True,
+                    )
+                    current = mixed
+                    ctx.logger.info(
+                        "branding.music_mixed", clip_id=str(clip_id), track=track_key
+                    )
+
+            await storage.put(ref, current.read_bytes(), content_type="video/mp4")
 
         clip.mark_branded(bucket=_MEDIA_BUCKET, key=key)
         await ctx.uow.clips.update(clip)

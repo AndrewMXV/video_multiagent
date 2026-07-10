@@ -98,8 +98,24 @@ def test_brand_profile_defaults() -> None:
 def test_render_profile_defaults_are_shorts_baseline() -> None:
     p = RenderProfile()
     assert (p.width, p.height, p.video_codec, p.crf) == (1080, 1920, "libx264", 23)
+    # increment 10 post-processing is ON by default (user decision)
+    assert (p.mirror, p.sharpen) == (True, True)
     with pytest.raises((AttributeError, TypeError)):
         p.width = 720  # type: ignore[misc]
+
+
+@pytest.mark.asyncio
+async def test_fake_mix_music_derives_from_track_and_src(tmp_path: Path) -> None:
+    import hashlib
+    v = FakeVideoProcessor()
+    src = tmp_path / "src.mp4"
+    src.write_bytes(b"FAKE-BRANDED-INPUT-BYTES")
+    music = tmp_path / "beat.mp3"
+    music.write_bytes(b"MP3")
+    out = tmp_path / "out.mp4"
+    await v.mix_music(src, out, music=music, music_gain_db=-12.0, duck=True)
+    digest = hashlib.sha1(b"beat.mp3").hexdigest()[:8].encode()
+    assert out.read_bytes() == b"FAKE-MUSIC-" + digest + b"-" + src.read_bytes()[:16]
 
 
 def test_factories_declare_kind_and_name() -> None:

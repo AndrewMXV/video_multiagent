@@ -17,6 +17,7 @@ from vpipe.core.config import config_dir
 from vpipe.core.observability import get_logger
 from vpipe.core.pipeline import build_reducer, load_pipeline
 from vpipe.core.ports.event_bus import Subscription
+from vpipe.core.ports.video import RenderProfile
 from vpipe.core.worker import Worker
 from vpipe.persistence.outbox import OutboxRelay
 from vpipe.workers.branding import Branding
@@ -50,9 +51,17 @@ def build_worker_registry(container: AppContainer) -> dict[str, Worker]:
             max_input_tokens=container.settings.llm.max_input_tokens,
         ),
         ClipDiscovery(),
-        VideoCutter(),
+        VideoCutter(
+            profile=RenderProfile(
+                mirror=container.settings.render.mirror,
+                sharpen=container.settings.render.sharpen,
+            )
+        ),
         Subtitle(),
-        Branding(),
+        Branding(
+            music=container.settings.render.music,
+            music_gain_db=container.settings.render.music_gain_db,
+        ),
         Metadata(),
         Qa(),
         Publishing(privacy_status=container.settings.publisher.privacy_status),
