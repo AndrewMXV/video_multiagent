@@ -33,11 +33,14 @@ class TelegramNotifier(Notifier):
 
     async def send(self, text: str) -> None:
         url = f"{_API}/bot{self._config.token}/sendMessage"
+        # Plain text (NO parse_mode): messages carry arbitrary content — error
+        # strings, ids, URLs — that breaks Markdown entity parsing (HTTP 400
+        # "can't parse entities", found on the first real run). Emoji + labels
+        # carry the emphasis instead.
         payload = {
             "chat_id": self._config.chat_id,
             "text": text,
-            "parse_mode": "Markdown",
-            "disable_web_page_preview": False,
+            "disable_web_page_preview": True,
         }
         async with httpx.AsyncClient(timeout=self._config.timeout_s) as client:
             resp = await client.post(url, json=payload)
@@ -74,7 +77,8 @@ class TelegramClient:
     async def send(self, text: str, *, reply_markup: dict | None = None) -> None:
         url = f"{_API}/bot{self._config.token}/sendMessage"
         payload: dict[str, Any] = {
-            "chat_id": self._config.chat_id, "text": text, "parse_mode": "Markdown",
+            "chat_id": self._config.chat_id, "text": text,
+            "disable_web_page_preview": True,
         }
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup

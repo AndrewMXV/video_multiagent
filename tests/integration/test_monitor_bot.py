@@ -93,8 +93,8 @@ async def test_push_sends_each_event_once(tmp_path) -> None:
     sent = await bot.push_tick()
     assert sent == 4                                   # published + dlq + quota + rejected
     kinds = "\n".join(bot._notifier.sent)
-    assert "Published" in kinds and "youtu.be/VID12345" in kinds
-    assert "dead-lettered" in kinds and "ffmpeg boom" in kinds
+    assert "PUBLISHED" in kinds and "youtu.be/VID12345" in kinds
+    assert "DEAD-LETTERED" in kinds and "ffmpeg boom" in kinds
     assert "quota" in kinds.lower()
     assert "rejected" in kinds.lower() and "copyright" in kinds
 

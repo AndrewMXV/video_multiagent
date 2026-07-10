@@ -20,9 +20,10 @@ async def test_fake_notifier_collects() -> None:
     assert n.sent == ["hi", "bye"]
 
 
-def test_formatters_are_readable_markdown() -> None:
-    assert "Published" in fmt_published("Great Clip", "https://youtu.be/abc")
-    assert "https://youtu.be/abc" in fmt_published(None, "https://youtu.be/abc")
+def test_formatters_are_plain_text_readable() -> None:
+    pub = fmt_published("youtube", "abc123")
+    assert "PUBLISHED" in pub and "https://youtu.be/abc123" in pub
+    assert "preview: xyz" in fmt_published("preview", "xyz")   # non-youtube fallback
     assert "quota" in fmt_quota().lower()
     dlq = fmt_dlq("publishing", "clip-123456789012", "boom")
     assert "publishing" in dlq and "boom" in dlq
@@ -30,6 +31,8 @@ def test_formatters_are_readable_markdown() -> None:
     assert "copyright" in rej and "vid123" in rej
     summ = fmt_summary(3, 3, 5, 1)
     assert "published: 3" in summ and "quota left: 3" in summ
+    # no Markdown emphasis characters that Telegram would try to parse
+    assert "*" not in pub and "`" not in dlq
 
 
 async def test_telegram_notifier_builds_sendmessage(monkeypatch) -> None:
@@ -60,7 +63,8 @@ async def test_telegram_notifier_builds_sendmessage(monkeypatch) -> None:
     assert captured["url"].endswith("/botT0KEN/sendMessage")
     assert captured["json"]["chat_id"] == "999"
     assert captured["json"]["text"] == "*hello*"
-    assert captured["json"]["parse_mode"] == "Markdown"
+    # plain text: NO parse_mode (arbitrary content must never break delivery)
+    assert "parse_mode" not in captured["json"]
 
 
 async def test_telegram_notifier_raises_on_non_200(monkeypatch) -> None:

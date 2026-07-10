@@ -41,28 +41,30 @@ def _platform_url(platform: str, external_id: str) -> str:
     return f"{platform}: {external_id}"
 
 
+# Plain text only (no Markdown) — messages mix arbitrary ids/errors/URLs that
+# break Telegram entity parsing; emoji + UPPERCASE carry the emphasis.
 def fmt_published(platform: str, external_id: str) -> str:
-    return f"✅ *Published* to {platform}\n{_platform_url(platform, external_id)}"
+    return f"✅ PUBLISHED to {platform}\n{_platform_url(platform, external_id)}"
 
 
 def fmt_quota() -> str:
-    return "⏳ *Daily quota exhausted* — publishing deferred to the next reset."
+    return "⏳ QUOTA EXHAUSTED for today — publishing deferred to the next reset."
 
 
 def fmt_dlq(worker: str, entity_id: str, error: str) -> str:
     return (
-        f"🛑 *Task dead-lettered* (`{worker}`)\n"
-        f"entity `{entity_id[:12]}`\n{(error or '')[:200]}"
+        f"🛑 TASK DEAD-LETTERED ({worker})\n"
+        f"entity {entity_id[:12]}\n{(error or '')[:200]}"
     )
 
 
 def fmt_rejected(reason: str, video_id: str) -> str:
-    return f"⛔ *Upload rejected* ({reason})\nvideo `{video_id}` — no strike-safe publish."
+    return f"⛔ UPLOAD REJECTED ({reason})\nvideo {video_id} — not published."
 
 
 def fmt_summary(published_today: int, quota_left: int, waiting: int, dead: int) -> str:
     return (
-        "📊 *Today*\n"
+        "📊 TODAY\n"
         f"published: {published_today}\n"
         f"quota left: {quota_left}\n"
         f"APPROVED waiting: {waiting}\n"
@@ -218,12 +220,12 @@ class MonitorBot:
             metrics = await stats_fn(ids)
         except Exception as exc:  # noqa: BLE001 - surfaced to the operator
             return f"⚠️ stats unavailable: {exc}"
-        lines = ["📈 *Recent videos*"]
+        lines = ["📈 Recent videos"]
         for vid in ids:
             m = metrics.get(vid, {})
             title = (m.get("title") or "")[:40]
             lines.append(
-                f"[{vid}](https://youtu.be/{vid}) {title}\n"
+                f"https://youtu.be/{vid} {title}\n"
                 f"  👁 {m.get('views', 0)}  👍 {m.get('likes', 0)}  💬 {m.get('comments', 0)}"
             )
         return "\n".join(lines)
