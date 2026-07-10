@@ -88,9 +88,19 @@ clip_id; music level = sidechain ducking under speech.
 - Integration (gated ffmpeg): real mix_music on a rendered clip + tiny wav.
 
 ## Real-run verification
-Re-run the full pipeline on the user's video with 2-3 music files dropped in
-`assets/music/`: confirm mirrored crisp look, readable subs/logo, audible
-ducked music, QA still approves, publish NOT triggered (user gate).
+- **Feature verification (done, 2026-07-10):** the render + branding stages
+  were driven through the REAL `FfmpegVideoProcessor` on the user's own video
+  (`How I Tricked The Internet.mp4`, span 239.6-277.1) with a seeded track —
+  no LLM. Result: mirrored frame (on-screen text reversed), 1080x1920 h264
+  preserved, music mixed under speech (final mean -17.9 dB / max -4.0 dB).
+  Plus 8/8 gated ffmpeg integration tests and the e2e music-wiring slice.
+- **Full-pipeline run: DEFERRED.** The end-to-end run on the user's video
+  dead-lettered at `movie_analysis` because NVIDIA NIM inference was
+  unresponsive (auth/routing 200 OK, chat completions hung >90 s on direct
+  curl) — an external outage at a stage unrelated to increment 10; the same
+  setup ran green earlier the same day. Re-run `vpipe ingest` + monitor once
+  NIM recovers to confirm mirror/subs/logo/music/QA together; publish stays
+  behind the user gate.
 
 ## Rollback
 All three features behind `VPIPE_RENDER__*` toggles; defaults ON per user
