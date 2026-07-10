@@ -32,11 +32,10 @@ from vpipe.core.scheduling import last_local_midnight
 from vpipe.core.tenancy import TenantContext
 from vpipe.persistence.task_store import TaskORM
 
-_PLATFORM = "youtube"
-
 
 @dataclass(frozen=True)
 class SchedulerConfig:
+    platform: str = "youtube"        # publications.platform + publish:{platform}: key prefix
     daily_cap: int = 6
     window_start_hour: int = 9
     window_end_hour: int = 23
@@ -112,15 +111,23 @@ class PublishScheduler:
         self._config = config
         self._log = logger or get_logger("vpipe.workers.publish_scheduler")
 
+    def _key_prefix(self) -> str:
+        return f"publish:{self._config.platform}:"
+
     async def _snapshot(self, session: AsyncSession, now: datetime) -> Snapshot:
         tid = self._tenant.tenant_id
+        platform = self._config.platform
         day_start = last_local_midnight(now, self._config.timezone)
+        # Tasks for THIS platform only: the platform is encoded in the
+        # idempotency key (`publish:{platform}:{clip}`), so a key-prefix filter
+        # scopes every task query without touching the JSON payload.
+        key_like = self._key_prefix() + "%"
 
         published_today = (
             await session.execute(
                 select(func.count()).select_from(PublicationORM).where(
                     PublicationORM.tenant_id == tid,
-                    PublicationORM.platform == _PLATFORM,
+                    PublicationORM.platform == platform,
                     PublicationORM.status == "published",
                     PublicationORM.published_at >= day_start,
                 )
@@ -132,6 +139,7 @@ class PublishScheduler:
                 select(func.min(TaskORM.available_at)).where(
                     TaskORM.tenant_id == tid,
                     TaskORM.worker == "publishing",
+                    TaskORM.idempotency_key.like(key_like),
                     TaskORM.status == "pending",
                     TaskORM.available_at > now,
                 )
@@ -148,32 +156,56 @@ class PublishScheduler:
                 select(func.max(TaskORM.available_at)).where(
                     TaskORM.tenant_id == tid,
                     TaskORM.worker == "publishing",
+                    TaskORM.idempotency_key.like(key_like),
                     TaskORM.available_at <= now,
                 )
             )
         ).scalar_one_or_none()
 
-        # Oldest APPROVED clip (FIFO) with NO publishing task yet. Compared in
-        # Python on the string clip-id: TaskORM.entity_id stores str(clip_id)
-        # (dashed), while a SQL cast of the Uuid column yields the un-dashed
-        # hex form — so an in-SQL join on the two would silently never match.
+        # Eligible: oldest clip that is publishable (APPROVED or already
+        # PUBLISHED to ANOTHER platform — fan-out) and not yet handled for THIS
+        # platform (no publish:{platform}: task AND no publication row for it).
+        # entity_id stores the dashed str(clip_id); compared in Python since a
+        # SQL cast of the Uuid column yields the un-dashed hex form.
         taken = {
             row for row in (
                 await session.execute(
                     select(TaskORM.entity_id).where(
-                        TaskORM.tenant_id == tid, TaskORM.worker == "publishing",
+                        TaskORM.tenant_id == tid,
+                        TaskORM.worker == "publishing",
+                        TaskORM.idempotency_key.like(key_like),
                     )
                 )
             ).scalars()
         }
-        approved = (
+        published_ids = {
+            str(row) for row in (
+                await session.execute(
+                    select(PublicationORM.clip_id).where(
+                        PublicationORM.tenant_id == tid,
+                        PublicationORM.platform == platform,
+                        PublicationORM.status == "published",
+                    )
+                )
+            ).scalars()
+        }
+        candidates = (
             await session.execute(
                 select(ClipORM.id)
-                .where(ClipORM.tenant_id == tid, ClipORM.status == "approved")
+                .where(
+                    ClipORM.tenant_id == tid,
+                    ClipORM.status.in_(("approved", "published")),
+                    ClipORM.branded_key.is_not(None),
+                    ClipORM.seo_title.is_not(None),
+                )
                 .order_by(ClipORM.created_at.asc())
             )
         ).scalars().all()
-        eligible = next((str(cid) for cid in approved if str(cid) not in taken), None)
+        eligible = next(
+            (str(cid) for cid in candidates
+             if str(cid) not in taken and str(cid) not in published_ids),
+            None,
+        )
 
         return Snapshot(
             now=now,
@@ -199,11 +231,12 @@ class PublishScheduler:
                 worker="publishing",
                 entity_type="clip",
                 entity_id=plan.clip_id,
-                idempotency_key=f"publish:{plan.clip_id}",
+                idempotency_key=f"{self._key_prefix()}{plan.clip_id}",
+                payload={"platform": self._config.platform},
             )
         )
         self._log.info(
-            "scheduler.enqueued", clip_id=plan.clip_id,
+            "scheduler.enqueued", clip_id=plan.clip_id, platform=self._config.platform,
             published_today=snap.published_today, daily_cap=self._config.daily_cap,
         )
         return True
@@ -227,14 +260,14 @@ def _aware(dt: datetime | None) -> datetime | None:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
 
-def build_scheduler_config(settings) -> SchedulerConfig:
-    """Adapt ``Settings.scheduler`` to the loop's config dataclass."""
-    s = settings.scheduler
+def build_scheduler_config(platform, poll_s: float | None = None) -> SchedulerConfig:
+    """Adapt a ``PlatformSettings`` to the loop's per-platform config."""
     return SchedulerConfig(
-        daily_cap=s.daily_cap,
-        window_start_hour=s.window_start_hour,
-        window_end_hour=s.window_end_hour,
-        timezone=s.timezone,
-        interval_min=s.interval_min,
-        poll_s=s.poll_s,
+        platform=platform.name,
+        daily_cap=platform.daily_cap,
+        window_start_hour=platform.window_start_hour,
+        window_end_hour=platform.window_end_hour,
+        timezone=platform.timezone,
+        interval_min=platform.interval_min,
+        poll_s=poll_s if poll_s is not None else 60.0,
     )

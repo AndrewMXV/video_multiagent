@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import DateTime, String, Uuid
+from sqlalchemy import DateTime, String, Uuid, select
 from sqlalchemy.orm import Mapped, mapped_column
 
 from vpipe.persistence.base import Base, TenantMixin, TimestampMixin
@@ -41,6 +41,25 @@ class PublicationsRepo:
     def __init__(self, session, tenant_id) -> None:
         self._session = session
         self._tenant_id = tenant_id
+
+    async def exists(self, *, clip_id: UUID, platform: str) -> bool:
+        """True if this clip already has a publication on ``platform``.
+
+        Per-platform idempotency for multi-platform fan-out (increment 13): a
+        clip published to YouTube is still un-published on TikTok, so the guard
+        is (clip, platform), not clip.status.
+        """
+        row = (
+            await self._session.execute(
+                select(PublicationORM.id).where(
+                    PublicationORM.tenant_id == self._tenant_id,
+                    PublicationORM.clip_id == clip_id,
+                    PublicationORM.platform == platform,
+                    PublicationORM.status == "published",
+                )
+            )
+        ).scalar_one_or_none()
+        return row is not None
 
     async def record_published(
         self, *, clip_id: UUID, platform: str, external_id: str, published_at: datetime

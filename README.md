@@ -225,6 +225,25 @@ vpipe run-bot                        # Telegram monitoring bot: pushes events + 
 > token it runs a no-op fake notifier. httpx honors the env proxy directly (no
 > pysocks, unlike the youtube client).
 
+> **Multi-platform (increment 13).** `Settings.platforms` (YAML) is a list of
+> publish targets — each a `{name, provider, enabled, privacy_status, daily_cap,
+> window_*, timezone, interval_min}`. Unset → one `youtube` platform is
+> synthesized from the legacy `publisher`/`scheduler` sections (inc 11/12
+> behavior byte-identical). Every APPROVED clip fans out to every enabled
+> platform (one 9:16 render for all), each paced by its OWN scheduler on its
+> OWN schedule. Per-platform state lives in `publications(clip, platform)`
+> (not `clip.status`), the task key is `publish:{platform}:{clip_id}`, and
+> `vpipe publish [--platform NAME]` enqueues to one or all. Providers: `youtube`
+> (real), `fake` (CI), `dryrun` (offline stub — the ready seam a real TikTok /
+> Reels adapter drops into: implement the `Publisher` port, add a `platforms`
+> entry). Example config:
+>
+> ```yaml
+> platforms:
+>   - {name: youtube, provider: youtube, daily_cap: 6, timezone: America/Los_Angeles}
+>   - {name: preview, provider: dryrun,  daily_cap: 20, window_start_hour: 0, window_end_hour: 24}
+> ```
+
 > **Autonomous scheduler (increment 11).** `vpipe run-scheduler` (also folded
 > into `run-all` when `VPIPE_SCHEDULER__ENABLED=true`) continuously enqueues
 > `publishing` tasks on a schedule instead of the manual `vpipe publish`. It is

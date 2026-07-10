@@ -12,6 +12,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from vpipe.composition.container import AppContainer
+from vpipe.composition.platforms import build_publishers, resolve_platforms
 from vpipe.contexts.movies.analysis import ClipRules
 from vpipe.core.config import config_dir
 from vpipe.core.observability import get_logger
@@ -64,7 +65,11 @@ def build_worker_registry(container: AppContainer) -> dict[str, Worker]:
         ),
         Metadata(),
         Qa(),
-        Publishing(privacy_status=container.settings.publisher.privacy_status),
+        Publishing(
+            publishers=build_publishers(container.settings),
+            privacy={p.name: p.privacy_status
+                     for p in resolve_platforms(container.settings)},
+        ),
     ]
     return {worker.task_type: worker for worker in workers}
 

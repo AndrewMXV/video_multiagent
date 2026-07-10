@@ -16,6 +16,7 @@ from alembic import command as alembic_command
 from alembic.config import Config
 
 from vpipe.composition.container import build_container
+from vpipe.composition.platforms import resolve_platforms
 from vpipe.composition.workers import (
     build_outbox_relay,
     build_worker_registry,
@@ -205,18 +206,20 @@ def run_all(poll: float = 1.0) -> None:
                 relay.run_forever(timedelta(seconds=poll)),
                 *(r.run_forever(timedelta(seconds=poll)) for r in runners),
             ]
-            # Arm the autonomous publish scheduler only when enabled (default
-            # off): it drives REAL uploads, so it must be opted into.
+            # Arm one autonomous publish scheduler PER enabled platform (default
+            # off): they drive REAL uploads, so must be opted into. Each paces
+            # independently on its own schedule.
             if settings.scheduler.enabled:
-                scheduler = PublishScheduler(
-                    session_factory=container.session_factory,
-                    queue=container.queue,
-                    clock=SystemClock(),
-                    tenant=tenant_ctx,
-                    config=build_scheduler_config(settings),
-                    logger=get_logger("vpipe.worker.publish_scheduler"),
-                )
-                loops.append(scheduler.run_forever())
+                for platform in resolve_platforms(settings):
+                    scheduler = PublishScheduler(
+                        session_factory=container.session_factory,
+                        queue=container.queue,
+                        clock=SystemClock(),
+                        tenant=tenant_ctx,
+                        config=build_scheduler_config(platform, poll_s=poll),
+                        logger=get_logger(f"vpipe.worker.scheduler.{platform.name}"),
+                    )
+                    loops.append(scheduler.run_forever())
             # Arm the monitoring bot's push loop when enabled (default off). The
             # notifier is Telegram when configured, else a no-op fake.
             if settings.telegram.enabled:
@@ -257,15 +260,18 @@ def run_scheduler() -> None:
                 tenant = await seed_default_tenant(session)
                 await session.commit()
             tenant_ctx = TenantContext(tenant_id=TenantId(str(tenant.id)))
-            scheduler = PublishScheduler(
-                session_factory=container.session_factory,
-                queue=container.queue,
-                clock=SystemClock(),
-                tenant=tenant_ctx,
-                config=build_scheduler_config(settings),
-                logger=get_logger("vpipe.worker.publish_scheduler"),
-            )
-            await scheduler.run_forever()
+            schedulers = [
+                PublishScheduler(
+                    session_factory=container.session_factory,
+                    queue=container.queue,
+                    clock=SystemClock(),
+                    tenant=tenant_ctx,
+                    config=build_scheduler_config(platform),
+                    logger=get_logger(f"vpipe.worker.scheduler.{platform.name}"),
+                )
+                for platform in resolve_platforms(settings)
+            ]
+            await asyncio.gather(*(s.run_forever() for s in schedulers))
         finally:
             await stack.aclose()
 
@@ -319,13 +325,17 @@ def run_bot() -> None:
 @app.command()
 def publish(
     limit: int = typer.Option(3, help="Max clips to enqueue (quota: ~6 uploads/day)."),
+    platform: str | None = typer.Option(
+        None, help="Target platform name; default: every enabled platform (fan-out)."
+    ),
     tenant: str | None = typer.Option(None, help="Tenant id (defaults to the default tenant)."),
 ) -> None:
     """Enqueue publishing tasks for the top-N APPROVED clips (by viral_score).
 
-    Idempotent: each clip's task carries idempotency_key ``publish:{clip_id}``,
-    so re-running the command never duplicates an upload. The stack
-    (``vpipe run-all`` / scripts/run-local.sh) must be running to process them.
+    Fans out to every enabled platform (or just ``--platform NAME``). Each task
+    carries idempotency_key ``publish:{platform}:{clip_id}``, so re-running
+    never duplicates an upload and a clip publishes to each platform once. The
+    stack (``vpipe run-all``) must be running to process them.
     """
     configure_logging(json=False)
 
@@ -336,6 +346,17 @@ def publish(
         from vpipe.core.ports.task_queue import TaskSpec
 
         settings = load_settings()
+        targets = [p.name for p in resolve_platforms(settings)]
+        if platform is not None:
+            if platform not in targets:
+                raise typer.BadParameter(
+                    f"unknown/disabled platform {platform!r}; enabled: {targets or '<none>'}"
+                )
+            targets = [platform]
+        if not targets:
+            typer.echo("no enabled platforms configured")
+            return
+
         container, stack = await build_container(settings)
         try:
             tenant_ctx = await _resolve_ingest_tenant(container, tenant)
@@ -355,20 +376,25 @@ def publish(
                 typer.echo("no APPROVED clips to publish")
                 return
             for row in rows:
-                await container.queue.enqueue(
-                    TaskSpec(
-                        tenant_id=tenant_ctx.tenant_id,
-                        worker="publishing",
-                        entity_type="clip",
-                        entity_id=str(row.id),
-                        idempotency_key=f"publish:{row.id}",
+                for name in targets:
+                    await container.queue.enqueue(
+                        TaskSpec(
+                            tenant_id=tenant_ctx.tenant_id,
+                            worker="publishing",
+                            entity_type="clip",
+                            entity_id=str(row.id),
+                            idempotency_key=f"publish:{name}:{row.id}",
+                            payload={"platform": name},
+                        )
                     )
-                )
                 typer.echo(
-                    f"enqueued publish: [{row.start_time:.0f}-{row.end_time:.0f}] "
-                    f"score={row.viral_score} {row.seo_title!r}"
+                    f"enqueued publish -> {', '.join(targets)}: "
+                    f"[{row.start_time:.0f}-{row.end_time:.0f}] {row.seo_title!r}"
                 )
-            typer.echo(f"{len(rows)} clip(s) enqueued — keep the stack running")
+            typer.echo(
+                f"{len(rows)} clip(s) x {len(targets)} platform(s) enqueued — "
+                "keep the stack running"
+            )
         finally:
             await stack.aclose()
 

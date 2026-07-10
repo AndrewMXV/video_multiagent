@@ -27,8 +27,6 @@ from vpipe.core.tenancy import TenantContext
 from vpipe.persistence.notifications import NotificationsRepo
 from vpipe.persistence.task_store import TaskORM
 
-_PLATFORM = "youtube"
-
 
 class Pending(NamedTuple):
     kind: str          # ledger dedupe kind
@@ -37,8 +35,14 @@ class Pending(NamedTuple):
 
 
 # --------------------------- pure message formatters -------------------------
-def fmt_published(title: str | None, url: str) -> str:
-    return f"✅ *Published*\n{title or '(untitled)'}\n{url}"
+def _platform_url(platform: str, external_id: str) -> str:
+    if platform == "youtube":
+        return f"https://youtu.be/{external_id}"
+    return f"{platform}: {external_id}"
+
+
+def fmt_published(platform: str, external_id: str) -> str:
+    return f"✅ *Published* to {platform}\n{_platform_url(platform, external_id)}"
 
 
 def fmt_quota() -> str:
@@ -95,19 +99,20 @@ class MonitorBot:
         tid = self._tenant.tenant_id
         out: list[Pending] = []
 
-        # published — one per publication row
+        # published — one per publication row, across ALL platforms
         pubs = (
             await session.execute(
                 select(PublicationORM).where(
                     PublicationORM.tenant_id == tid,
-                    PublicationORM.platform == _PLATFORM,
                     PublicationORM.status == "published",
                 )
             )
         ).scalars().all()
         for p in pubs:
-            url = f"https://youtu.be/{p.external_id}"
-            out.append(Pending("published", str(p.external_id), fmt_published(None, url)))
+            out.append(Pending(
+                "published", f"{p.platform}:{p.external_id}",
+                fmt_published(p.platform, str(p.external_id)),
+            ))
 
         # dlq — one per dead task
         dead = (
@@ -183,14 +188,19 @@ class MonitorBot:
         return sent
 
     async def recent_published(self, limit: int = 5) -> list[tuple[str, str]]:
-        """(external_id, title-or-none) of the newest published videos."""
+        """(external_id, title-or-none) of the newest published YOUTUBE videos.
+
+        Scoped to youtube: /stats reads live metrics via the YouTube Data API,
+        which only that platform exposes here (other platforms have no metrics
+        fetcher yet).
+        """
         tid = self._tenant.tenant_id
         async with self._sf() as session:
             rows = (await session.execute(
                 select(PublicationORM.external_id, PublicationORM.clip_id)
                 .where(
                     PublicationORM.tenant_id == tid,
-                    PublicationORM.platform == _PLATFORM,
+                    PublicationORM.platform == "youtube",
                     PublicationORM.status == "published",
                 )
                 .order_by(PublicationORM.published_at.desc())
@@ -224,9 +234,10 @@ class MonitorBot:
         tid = self._tenant.tenant_id
         day_start = last_local_midnight(now, self._config.timezone)
         async with self._sf() as session:
+            # published today across ALL platforms (multi-platform overview)
             published = (await session.execute(
                 select(func.count()).select_from(PublicationORM).where(
-                    PublicationORM.tenant_id == tid, PublicationORM.platform == _PLATFORM,
+                    PublicationORM.tenant_id == tid,
                     PublicationORM.status == "published",
                     PublicationORM.published_at >= day_start,
                 )
