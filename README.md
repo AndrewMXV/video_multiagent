@@ -346,6 +346,20 @@ vpipe migrate && vpipe seed   # RE-RUN migrate after every code update:
 # published clip ships WITHOUT the watermark. Re-provision after any reseed.
 ffmpeg -i your_logo.jpg storage/local/media/t/<tenant_id>/assets/logo.png
 
+# background music (increment 10): drop any number of NO-COPYRIGHT files
+# (mp3/m4a/wav/ogg) under assets/music/ — a track is picked per clip
+# DETERMINISTICALLY from the clip id and mixed under the speech with
+# sidechain ducking (~-12 dB while someone talks, swells in pauses).
+# No files -> clips ship without music ('branding.music_absent' warning).
+# Same fresh-DB gotcha as the logo: re-provision after any reseed.
+cp your_tracks/*.mp3 storage/local/media/t/<tenant_id>/assets/music/
+
+# render post-processing knobs (increment 10, all default ON):
+#   VPIPE_RENDER__MIRROR=false      # horizontal flip (anti-Content-ID)
+#   VPIPE_RENDER__SHARPEN=false     # light unsharp+contrast "HQ" look
+#   VPIPE_RENDER__MUSIC=false       # background-music mix
+#   VPIPE_RENDER__MUSIC_GAIN_DB=-12 # music bed level
+
 scripts/run-local.sh start             # ONE process: vpipe run-all (relay + engine + all 7 workers)
 vpipe ingest ./your_video.mp4 --title "My Video"
 # ... watch .local-run/logs/run-all.log; when the workflow completes:

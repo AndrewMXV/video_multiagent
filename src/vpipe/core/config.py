@@ -120,6 +120,20 @@ class PublisherSettings(BaseModel):
     token_path: str = ".secrets/youtube_token.json"
 
 
+class RenderSettings(BaseModel):
+    """Render post-processing + music knobs (increment 10; user decisions).
+
+    All default ON; ``false`` restores the pre-increment-10 output. ``mirror``
+    and ``sharpen`` feed the RENDER stage's RenderProfile; ``music*`` feed the
+    branding stage's mix (deterministic track pick from ``assets/music/``).
+    """
+
+    mirror: bool = True
+    sharpen: bool = True
+    music: bool = True
+    music_gain_db: float = -12.0
+
+
 class ClipRulesSettings(BaseModel):
     """Deterministic candidate-clip filtering rules (consumed by MovieAnalysis)."""
 
@@ -156,6 +170,7 @@ class Settings(BaseSettings):
     stt: SttSettings = SttSettings()
     llm: LlmSettings = LlmSettings()
     publisher: PublisherSettings = PublisherSettings()
+    render: RenderSettings = RenderSettings()
     clip_rules: ClipRulesSettings = ClipRulesSettings()
     workers: WorkerRuntimeSettings = WorkerRuntimeSettings()
 

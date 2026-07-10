@@ -55,6 +55,13 @@ class FakeVideoProcessor(VideoProcessor):
         dst.write_bytes(b"FAKE-BRAND-" + digest + b"-" + src_bytes[:16])  # noqa: ASYNC240
 
 
+    async def mix_music(
+        self, src: Path, dst: Path, *, music: Path, music_gain_db: float, duck: bool
+    ) -> None:  # noqa: ARG002 - deterministic stub
+        src_bytes = src.read_bytes()  # noqa: ASYNC240
+        digest = hashlib.sha1(music.name.encode()).hexdigest()[:8].encode()
+        dst.write_bytes(b"FAKE-MUSIC-" + digest + b"-" + src_bytes[:16])  # noqa: ASYNC240
+
     async def measure_audio(self, src: Path) -> AudioStats:  # noqa: ARG002 - stub
         # Coherent with a real voiced clip so the QA silence check passes honestly.
         return AudioStats(mean_volume_db=-18.0, max_volume_db=-5.0)

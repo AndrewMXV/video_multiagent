@@ -119,6 +119,13 @@ class MinioStorageProvider(StorageProvider):
             expires=timedelta(seconds=expires_s),
         )
 
+    async def list_keys(self, bucket: str, *, prefix: str) -> list[str]:
+        def _list() -> list[str]:
+            objects = self._client.list_objects(bucket, prefix=prefix, recursive=True)
+            return sorted(obj.object_name for obj in objects)
+
+        return await asyncio.to_thread(_list)
+
 
 class MinioStorageFactory(PluginFactory):
     """Factory registering the MinIO storage provider under (STORAGE, "minio")."""

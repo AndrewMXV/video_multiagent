@@ -30,6 +30,7 @@ pytestmark = pytest.mark.asyncio
 
 _BRANDED = b"BRANDED-CLIP-BYTES-" + b"x" * 2048  # > min_video_bytes
 _THUMB = b"THUMB-JPEG-" + b"y" * 256             # > min_thumb_bytes
+_SUBTITLED = b"SUBTITLED-CLIP-BYTES-" + b"z" * 512  # silence measured HERE (pre-music)
 
 
 class FakeClipRepo:
@@ -138,6 +139,22 @@ class _SilentAudioVideo(FakeVideoProcessor):
         return AudioStats(mean_volume_db=-72.0, max_volume_db=-60.0)
 
 
+class _SilentOnlyOnSubtitledVideo(FakeVideoProcessor):
+    """Silent stats ONLY for the subtitled artifact; branded reads as voiced.
+
+    Discriminates WHICH file QA measures: since increment 10 the branded final
+    carries the music bed (never silent), so the silence gate must probe the
+    speech-only subtitled artifact — this fake rejects the clip only if it does.
+    """
+
+    async def measure_audio(self, src):
+        from vpipe.core.ports.video import AudioStats
+
+        if "subtitled" in src.name:
+            return AudioStats(mean_volume_db=-72.0, max_volume_db=-60.0)
+        return AudioStats(mean_volume_db=-18.0, max_volume_db=-5.0)
+
+
 def _movie(tenant_id: TenantId) -> Movie:
     movie = Movie.register(tenant_id=tenant_id, title="My Movie", source="local",
                            language="en", source_path="/library/m.mp4")
@@ -183,7 +200,11 @@ def _task_for(clip: Clip) -> LeasedTask:
 
 
 def _storage_for(clip: Clip) -> FakeStorage:
-    return FakeStorage({clip.branded_key: _BRANDED, clip.thumb_key: _THUMB})
+    return FakeStorage({
+        clip.branded_key: _BRANDED,
+        clip.thumb_key: _THUMB,
+        clip.subtitled_key: _SUBTITLED,
+    })
 
 
 async def test_qa_approves_coherent_bundle_and_records_compliance() -> None:
@@ -220,6 +241,22 @@ async def test_qa_technical_failure_rejects_and_skips_paid_moderation() -> None:
     (rec,) = ctx.uow.compliance.records
     assert rec["event_type"] == "qa.rejected"
     assert rec["details"]["moderation_skipped"] is True
+
+
+async def test_qa_measures_silence_on_the_subtitled_artifact() -> None:
+    """Increment 10: the branded final carries the music bed and is never
+    silent — lost speech is only visible on the subtitled artifact. A clip
+    whose SUB is silent while its BRANDED is voiced must still be rejected."""
+    movie = _movie(TenantId(str(uuid4())))
+    clip = _ready_clip(movie)
+    llm = _CountingLlm()
+    ctx = _ctx(clip, movie, llm=llm, video=_SilentOnlyOnSubtitledVideo(),
+               storage=_storage_for(clip))
+
+    await Qa().handle(_task_for(clip), ctx)
+
+    assert clip.status is ClipStatus.REJECTED
+    assert any("audio_silence" in r for r in clip.qa_reasons)
 
 
 async def test_qa_moderation_reject_rejects_with_reasons() -> None:

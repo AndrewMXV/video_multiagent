@@ -79,3 +79,12 @@ class StorageProvider(ABC):
     @abstractmethod
     async def presign_get(self, ref: ObjectRef, *, expires_s: int = 3600) -> str:
         """Return a time-limited pre-signed URL granting GET access to ``ref``."""
+
+    @abstractmethod
+    async def list_keys(self, bucket: str, *, prefix: str) -> list[str]:
+        """Return the sorted object keys under ``prefix`` in ``bucket``.
+
+        Asset discovery (e.g. ``assets/music/``). Keys come back FULL — the
+        same shape ``get``/``exists`` accept — sorted for determinism; an
+        empty list is a normal outcome, not an error.
+        """

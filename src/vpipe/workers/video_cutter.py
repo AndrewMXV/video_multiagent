@@ -41,6 +41,11 @@ class VideoCutter(Worker):
 
     task_type: ClassVar[str] = "video_cutter"
 
+    def __init__(self, *, profile: RenderProfile | None = None) -> None:
+        # Composition threads Settings.render (mirror/sharpen) in here; the
+        # default profile keeps unit harnesses zero-ceremony.
+        self._profile = profile or RenderProfile()
+
     async def handle(self, task: LeasedTask, ctx: WorkerContext) -> WorkerResult:
         clip_id = ClipId(task.entity_id)
         clip: Clip | None = await ctx.uow.clips.get(clip_id)
@@ -65,7 +70,7 @@ class VideoCutter(Worker):
             out = Path(td) / "render.mp4"
             # may raise RetryableError
             await video.render_clip(
-                src, out, start=clip.start_time, end=clip.end_time, profile=RenderProfile()
+                src, out, start=clip.start_time, end=clip.end_time, profile=self._profile
             )
             # Grouped renders: every artifact of one movie lands in one folder
             # (readable title slug + id prefix). Downstream stages DERIVE their

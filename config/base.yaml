@@ -19,6 +19,11 @@ stt:
   openai_model: whisper-1
 llm:
   provider: fake
+render:
+  mirror: true
+  sharpen: true
+  music: true
+  music_gain_db: -12.0
 clip_rules:
   min_clip_s: 25
   max_clip_s: 60

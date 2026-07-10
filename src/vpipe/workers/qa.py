@@ -64,7 +64,12 @@ class Qa(Worker):
             )
             return WorkerResult()
 
-        if clip.status is not ClipStatus.READY or not clip.branded_key or not clip.thumb_key:
+        if (
+            clip.status is not ClipStatus.READY
+            or not clip.branded_key
+            or not clip.thumb_key
+            or not clip.subtitled_key
+        ):
             raise InvariantViolation(
                 f"qa: clip {clip_id} not ready (status={clip.status.value!r})"
             )
@@ -90,8 +95,19 @@ class Qa(Worker):
                 ObjectRef(bucket=clip.thumb_bucket or _MEDIA_BUCKET, key=clip.thumb_key),
                 thumb,
             )
+            # Silence is measured on the SUBTITLED artifact (speech only):
+            # the branded final carries the music bed since increment 10, so
+            # it is never silent and would blind the check to lost speech.
+            subtitled = Path(td) / "subtitled.mp4"
+            await _download(
+                storage,
+                ObjectRef(
+                    bucket=clip.subtitled_bucket or _MEDIA_BUCKET, key=clip.subtitled_key
+                ),
+                subtitled,
+            )
             media = await video.probe(branded)
-            audio = await video.measure_audio(branded)
+            audio = await video.measure_audio(subtitled)
             technical = run_technical_checks(
                 media=media,
                 audio=audio,

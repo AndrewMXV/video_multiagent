@@ -47,6 +47,31 @@ async def test_resolver_prefixes_storage_keys_by_tenant(tmp_path):
     assert got == b"payload"
 
 
+async def test_scoped_list_keys_strips_the_tenant_prefix(tmp_path):
+    """list_keys is scope-transparent: results feed straight back into get(),
+    another tenant's assets never leak in, and the local-fs ``.__ct__``
+    content-type sidecars are excluded."""
+    registry = InMemoryPluginRegistry()
+    registry.register(LocalFsStorageFactory())
+    tenant_a = TenantContext(tenant_id=new_tenant_id())
+    tenant_b = TenantContext(tenant_id=new_tenant_id())
+    storage_a = _resolver(registry, tenant_a, tmp_path).resolve(ProviderKind.STORAGE)
+    storage_b = _resolver(registry, tenant_b, tmp_path).resolve(ProviderKind.STORAGE)
+
+    await storage_a.put(
+        ObjectRef(bucket="media", key="assets/music/b.mp3"), b"x", content_type="audio/mpeg"
+    )
+    await storage_a.put(ObjectRef(bucket="media", key="assets/music/a.mp3"), b"x")
+    await storage_a.put(ObjectRef(bucket="media", key="assets/logo.png"), b"x")
+    await storage_b.put(ObjectRef(bucket="media", key="assets/music/other.mp3"), b"x")
+
+    listed = await storage_a.list_keys("media", prefix="assets/music/")
+    assert listed == ["assets/music/a.mp3", "assets/music/b.mp3"]  # no sidecar, no tenant B
+    # returned keys are directly consumable by the same scoped provider
+    got = b"".join([c async for c in storage_a.get(ObjectRef(bucket="media", key=listed[0]))])
+    assert got == b"x"
+
+
 async def test_resolver_isolates_tenants(tmp_path):
     registry = InMemoryPluginRegistry()
     registry.register(LocalFsStorageFactory())

@@ -125,6 +125,18 @@ class TenantScopedStorage(StorageProvider):
     async def presign_get(self, ref: ObjectRef, *, expires_s: int = 3600) -> str:
         return await self._inner.presign_get(self._scope(ref), expires_s=expires_s)
 
+    async def list_keys(self, bucket: str, *, prefix: str) -> list[str]:
+        # A prefix goes through the same validation/scoping as a key, and the
+        # tenant prefix is STRIPPED from results so callers stay scope-agnostic
+        # (returned keys feed straight back into get()/exists()).
+        scoped = (
+            self._scope(ObjectRef(bucket=bucket, key=prefix)).key
+            if prefix
+            else self._prefix
+        )
+        keys = await self._inner.list_keys(bucket, prefix=scoped)
+        return [k.removeprefix(self._prefix) for k in keys]
+
 
 class ConfiguredResolver(ProviderResolver):
     """Resolve provider ports from a registry using per-kind config defaults.

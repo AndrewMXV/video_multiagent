@@ -115,6 +115,19 @@ class LocalFsStorageProvider(StorageProvider):
         expires_at = int(time.time()) + expires_s
         return f"file://{path}?expires={expires_at}"
 
+    async def list_keys(self, bucket: str, *, prefix: str) -> list[str]:
+        # S3-style STRING-prefix semantics: walk the bucket root and filter —
+        # the prefix never touches a filesystem join, so it cannot traverse.
+        base = (self._root / bucket).resolve()
+        if not base.is_dir():
+            return []
+        keys = (
+            p.relative_to(base).as_posix()
+            for p in base.rglob("*")
+            if p.is_file() and not p.name.endswith(_CT_SUFFIX)
+        )
+        return sorted(k for k in keys if k.startswith(prefix))
+
 
 class LocalFsStorageFactory(PluginFactory):
     """Build a :class:`LocalFsStorageProvider` from :class:`LocalFsConfig`."""
