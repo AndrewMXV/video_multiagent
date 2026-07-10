@@ -15,15 +15,17 @@ Error mapping (decision #4 of the inc-9 spec):
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar
 
 from pydantic import BaseModel
 
-from vpipe.core.errors import InvariantViolation, RetryableError
+from vpipe.core.errors import DeferTask, InvariantViolation, RetryableError
 from vpipe.core.observability import get_logger
 from vpipe.core.ports.plugins import PluginFactory, ProviderKind
 from vpipe.core.ports.publisher import Publisher, PublishResult
+from vpipe.core.scheduling import next_youtube_quota_reset
 
 _logger = get_logger(__name__)
 
@@ -171,8 +173,13 @@ class YouTubePublisher(Publisher):
         reason = _error_reason(exc)
         status = getattr(getattr(exc, "resp", None), "status", None)
         if reason in _QUOTA_REASONS:
-            return InvariantViolation(
-                f"youtube {op}: daily quota exhausted ({reason}) — replay tomorrow"
+            # Quota is not a failure — DEFER the SAME task until the real reset
+            # (midnight US Pacific). A terminal nack would burn the clip's
+            # idempotency key; a backoff nack would exhaust max_retries before
+            # the reset. DeferTask parks the task with attempt untouched.
+            until = next_youtube_quota_reset(datetime.now(UTC))
+            return DeferTask(
+                until, f"youtube {op}: daily quota exhausted ({reason}) — deferred to reset"
             )
         if status is not None and int(status) >= 500:
             return RetryableError(f"youtube {op}: transient {status}: {exc}")

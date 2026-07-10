@@ -254,3 +254,25 @@ class SqliteTaskQueue(TaskQueue):
                     row.status = TaskStatus.PENDING
                     row.attempt += 1
                     row.available_at = now + retry_in
+
+    async def defer(
+        self, task_id: UUID, lease_token: UUID, *, until: datetime, reason: str,
+    ) -> None:
+        async with self._session_factory() as session:
+            async with session.begin():
+                row = await session.get(TaskORM, task_id)
+                if row is None:
+                    raise InvariantViolation(f"defer: task {task_id} not found")
+                if row.status != TaskStatus.LEASED or row.lease_token != lease_token:
+                    raise InvariantViolation(f"defer: stale lease token for task {task_id}")
+                # Park, NOT a failure: attempt is left untouched so a multi-hour
+                # wait (quota reset) never exhausts max_retries or burns the key.
+                row.status = TaskStatus.PENDING
+                row.lease_token = None
+                row.lease_expires_at = None
+                row.available_at = until
+                row.last_error = reason
+                _logger.info(
+                    "task.deferred", task_id=str(row.id), worker=row.worker,
+                    until=until.isoformat(), reason=reason,
+                )

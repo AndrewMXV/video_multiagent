@@ -31,6 +31,7 @@ from vpipe.core.ports.plugins import ProviderKind
 from vpipe.core.ports.storage import ObjectRef
 from vpipe.core.runner import RetryPolicy, WorkerRunner
 from vpipe.core.tenancy import TenantContext
+from vpipe.workers.publish_scheduler import PublishScheduler, build_scheduler_config
 
 _MEDIA_BUCKET = "media"
 _UPLOAD_CHUNK = 1 << 20  # 1 MiB streaming chunk
@@ -199,11 +200,59 @@ def run_all(poll: float = 1.0) -> None:
                 )
                 for worker_type, worker in registry.items()
             ]
-            _logger.info("run_all.started", workers=sorted(registry), poll_s=poll)
-            await asyncio.gather(
+            loops = [
                 relay.run_forever(timedelta(seconds=poll)),
                 *(r.run_forever(timedelta(seconds=poll)) for r in runners),
+            ]
+            # Arm the autonomous publish scheduler only when enabled (default
+            # off): it drives REAL uploads, so it must be opted into.
+            if settings.scheduler.enabled:
+                scheduler = PublishScheduler(
+                    session_factory=container.session_factory,
+                    queue=container.queue,
+                    clock=SystemClock(),
+                    tenant=tenant_ctx,
+                    config=build_scheduler_config(settings),
+                    logger=get_logger("vpipe.worker.publish_scheduler"),
+                )
+                loops.append(scheduler.run_forever())
+            _logger.info(
+                "run_all.started", workers=sorted(registry), poll_s=poll,
+                scheduler=settings.scheduler.enabled,
             )
+            await asyncio.gather(*loops)
+        finally:
+            await stack.aclose()
+
+    asyncio.run(_run())
+
+
+@app.command("run-scheduler")
+def run_scheduler() -> None:
+    """Run ONLY the autonomous publish scheduler loop (paces uploads under quota).
+
+    For the docker/multi-process profile; the local profile gets it folded into
+    ``run-all`` when ``VPIPE_SCHEDULER__ENABLED=true``.
+    """
+    configure_logging(json=True)
+
+    async def _run() -> None:
+        settings = load_settings()
+        container, stack = await build_container(settings)
+        try:
+            async with container.session_factory() as session:
+                tenant = await seed_default_tenant(session)
+                await session.commit()
+            tenant_ctx = TenantContext(tenant_id=TenantId(str(tenant.id)))
+            scheduler = PublishScheduler(
+                session_factory=container.session_factory,
+                queue=container.queue,
+                clock=SystemClock(),
+                tenant=tenant_ctx,
+                config=build_scheduler_config(settings),
+                logger=get_logger("vpipe.worker.publish_scheduler"),
+            )
+            await scheduler.run_forever()
         finally:
             await stack.aclose()
 

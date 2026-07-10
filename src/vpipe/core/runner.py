@@ -17,7 +17,7 @@ import structlog
 
 from vpipe.core.clock import Clock
 from vpipe.core.context import bind_correlation
-from vpipe.core.errors import InvariantViolation, RetryableError
+from vpipe.core.errors import DeferTask, InvariantViolation, RetryableError
 from vpipe.core.observability import bind_context
 from vpipe.core.ports.plugins import ProviderResolver
 from vpipe.core.ports.repository import UnitOfWork
@@ -148,6 +148,21 @@ class WorkerRunner:
                 except RetryableError as exc:
                     await uow.rollback()
                     await self._fail(leased, str(exc), retryable=True, log=log)
+                    return
+                except DeferTask as exc:
+                    # Deliberate "not now": park the SAME task until exc.until
+                    # WITHOUT counting a failure (attempt untouched, never DLQ).
+                    await uow.rollback()
+                    log.info(
+                        "task.defer", until=exc.until.isoformat(), reason=exc.reason
+                    )
+                    try:
+                        await self._queue.defer(
+                            leased.id, leased.lease_token,
+                            until=exc.until, reason=exc.reason or str(exc),
+                        )
+                    except InvariantViolation:
+                        log.warning("task.defer.fenced")
                     return
                 except TimeoutError as exc:
                     await uow.rollback()

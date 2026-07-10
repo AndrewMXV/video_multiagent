@@ -208,7 +208,21 @@ vpipe run-worker branding            # overlays tenant logo watermark, emits cli
 vpipe run-worker metadata            # SEO metadata (LLM) + cover thumbnail, emits clip.ready
 vpipe run-worker qa                  # publish gate: tech checks + moderation, emits clip.checked
 vpipe run-worker publishing          # uploads APPROVED clips to YouTube (enqueued by `vpipe publish`)
+vpipe run-scheduler                  # autonomous publish scheduler: paces uploads under the daily quota
 ```
+
+> **Autonomous scheduler (increment 11).** `vpipe run-scheduler` (also folded
+> into `run-all` when `VPIPE_SCHEDULER__ENABLED=true`) continuously enqueues
+> `publishing` tasks on a schedule instead of the manual `vpipe publish`. It is
+> stateless — every tick it reads the world and applies gates in order: only
+> inside the local active window (`VPIPE_SCHEDULER__WINDOW_START_HOUR`..`_END_HOUR`
+> in `_TIMEZONE`), pause while a task is quota-deferred, stop once
+> `_DAILY_CAP` (default 6) uploads have succeeded since the local midnight
+> reset, space one enqueue per interval (even spread across the window, or
+> `_INTERVAL_MIN`), then pick the oldest APPROVED clip with no publishing task
+> yet (FIFO). On a real `quotaExceeded` the publishing worker DEFERS its task
+> to the next YouTube reset (midnight US Pacific) — the same task, no attempt
+> spent, no duplicate upload. OFF by default (it drives real uploads).
 
 Finally, serve the API in another terminal:
 

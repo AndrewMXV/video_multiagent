@@ -153,6 +153,48 @@ async def _nack_retryable_retries_then_dead_letters_at_exhaustion(make_queue: Ma
     assert await queue.dequeue("scanner", lease=timedelta(seconds=60)) == []
 
 
+async def _defer_parks_without_counting_a_failure(make_queue: MakeQueue) -> None:
+    """defer() re-queues the SAME task at ``until`` with attempt UNCHANGED and
+    never dead-letters — the primitive behind quota-reset waits (increment 11).
+    A backoff-nack would bump attempt and eventually DLQ; defer must not."""
+    queue, clock = await make_queue()
+    tenant = new_tenant_id()
+    spec = TaskSpec(
+        tenant_id=tenant, worker="publishing", entity_type="clip",
+        entity_id="c1", max_retries=1,
+    )
+    await queue.enqueue(spec)
+
+    first = (await queue.dequeue("publishing", lease=timedelta(seconds=60)))[0]
+    assert first.attempt == 0
+    until = clock.now() + timedelta(hours=8)
+    await queue.defer(first.id, first.lease_token, until=until, reason="quota reset")
+
+    # Parked: not available before `until`, even long past any backoff window.
+    clock.advance(timedelta(hours=1))
+    assert await queue.dequeue("publishing", lease=timedelta(seconds=60)) == []
+
+    # Available again at `until`, and attempt is STILL 0 — no retry budget spent,
+    # so a second defer (or a real failure) still has the full budget.
+    clock.advance(timedelta(hours=8))
+    second = (await queue.dequeue("publishing", lease=timedelta(seconds=60)))[0]
+    assert second.id == first.id
+    assert second.attempt == 0
+
+
+async def _defer_wrong_token_rejected(make_queue: MakeQueue) -> None:
+    queue, _clock = await make_queue()
+    tenant = new_tenant_id()
+    await queue.enqueue(
+        TaskSpec(tenant_id=tenant, worker="publishing", entity_type="clip", entity_id="c1")
+    )
+    leased = (await queue.dequeue("publishing", lease=timedelta(seconds=60)))[0]
+    with pytest.raises(InvariantViolation):
+        await queue.defer(
+            leased.id, uuid4(), until=_clock.now() + timedelta(hours=1), reason="x",
+        )
+
+
 async def _extend_lease_prolongs_lease(make_queue: MakeQueue) -> None:
     queue, clock = await make_queue()
     tenant = uuid4()
@@ -221,6 +263,8 @@ async def taskqueue_contract_tests(make_queue: MakeQueue) -> None:
     await _expired_lease_is_reclaimed(make_queue)
     await _nack_terminal_dead_letters_immediately(make_queue)
     await _nack_retryable_retries_then_dead_letters_at_exhaustion(make_queue)
+    await _defer_parks_without_counting_a_failure(make_queue)
+    await _defer_wrong_token_rejected(make_queue)
     await _extend_lease_prolongs_lease(make_queue)
     await _extend_lease_wrong_token_rejected(make_queue)
     await _extend_lease_after_reclaim_rejected(make_queue)

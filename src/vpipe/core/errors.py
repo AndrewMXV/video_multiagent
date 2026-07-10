@@ -10,6 +10,7 @@ from __future__ import annotations
 __all__ = [
     "VpipeError",
     "RetryableError",
+    "DeferTask",
     "ProviderNotFound",
     "InvariantViolation",
     "InvalidStateTransition",
@@ -24,6 +25,23 @@ class VpipeError(Exception):
 
 class RetryableError(VpipeError):
     """A transient failure; the runner should nack with backoff and retry."""
+
+
+class DeferTask(VpipeError):
+    """A worker asks to park this task until ``until`` — NOT a failure.
+
+    Unlike ``RetryableError`` (backoff nack, bumps ``attempt``), a defer is a
+    deliberate "not now, come back at ``until``": the runner re-queues the SAME
+    task with ``available_at = until`` and LEAVES ``attempt`` untouched, so a
+    long wait (e.g. until the daily API-quota reset) never exhausts the retry
+    budget or dead-letters the task. The clip/entity is never re-enqueued, so
+    the idempotency key is never burned.
+    """
+
+    def __init__(self, until, reason: str = "") -> None:
+        super().__init__(reason or f"deferred until {until}")
+        self.until = until
+        self.reason = reason
 
 
 class ProviderNotFound(VpipeError):

@@ -150,6 +150,23 @@ class WorkerRuntimeSettings(BaseModel):
     handle_timeout_s: float = 900.0
 
 
+class SchedulerSettings(BaseModel):
+    """Autonomous publish-scheduler knobs (increment 11; user decisions).
+
+    OFF by default: it drives REAL uploads, so it must be armed explicitly
+    (``VPIPE_SCHEDULER__ENABLED=true``). When off, publishing stays manual via
+    ``vpipe publish`` and ``run-all`` never starts the scheduler loop.
+    """
+
+    enabled: bool = False
+    daily_cap: int = 6                       # ~10k quota / ~1600 units per upload
+    window_start_hour: int = 9               # local active window [start, end)
+    window_end_hour: int = 23
+    timezone: str = "America/Los_Angeles"    # aligns the day with the quota reset
+    interval_min: int | None = None          # None -> even spread across the window
+    poll_s: float = 60.0
+
+
 class Settings(BaseSettings):
     """Top-level settings; nested sections map to config sub-trees."""
 
@@ -173,6 +190,7 @@ class Settings(BaseSettings):
     render: RenderSettings = RenderSettings()
     clip_rules: ClipRulesSettings = ClipRulesSettings()
     workers: WorkerRuntimeSettings = WorkerRuntimeSettings()
+    scheduler: SchedulerSettings = SchedulerSettings()
 
     @classmethod
     def settings_customise_sources(

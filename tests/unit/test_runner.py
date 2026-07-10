@@ -185,6 +185,7 @@ class FakeQueue(TaskQueue):
         self.enqueued: list[TaskSpec] = []
         self.acked: list[tuple] = []
         self.nacked: list[dict] = []
+        self.deferred: list[dict] = []
 
     async def enqueue(self, spec: TaskSpec, *, uow: object | None = None) -> object:
         self._calls.append("enqueue")
@@ -207,6 +208,14 @@ class FakeQueue(TaskQueue):
         self.nacked.append(
             {"task_id": task_id, "lease_token": lease_token,
              "error": error, "retry_in": retry_in}
+        )
+
+    async def defer(self, task_id: object, lease_token: object, *,
+                    until, reason: str) -> None:
+        self._calls.append("defer")
+        self.deferred.append(
+            {"task_id": task_id, "lease_token": lease_token,
+             "until": until, "reason": reason}
         )
 
 
@@ -340,3 +349,26 @@ async def test_non_retryable_error_nacks_without_retry() -> None:
     assert queue.acked == []
     assert queue.nacked[0]["retry_in"] is None
     assert "ValueError" in queue.nacked[0]["error"]
+
+
+async def test_defer_task_parks_via_defer_not_nack() -> None:
+    """A DeferTask rolls back and DEFERS the same task — never nacks (no attempt
+    bump, no DLQ) and never acks. This is the quota-reset wait path."""
+    from vpipe.core.errors import DeferTask
+
+    until = datetime(2026, 7, 11, 7, 0, tzinfo=UTC)
+    calls: list[str] = []
+    worker = SpyWorker(exc=DeferTask(until, "quota exhausted"))
+    leased = _leased(attempt=0)
+    queue = FakeQueue(calls, leased=[leased])
+    uow = FakeUoW(calls, TenantContext(tenant_id=leased.tenant_id),
+                  FakeProcessedTasks(calls))
+
+    await _runner(worker, queue, uow).run_once()
+
+    assert uow.rolled_back is True
+    assert queue.acked == [] and queue.nacked == []            # neither ack nor nack
+    assert len(queue.deferred) == 1
+    d = queue.deferred[0]
+    assert d["task_id"] == leased.id and d["until"] == until
+    assert "quota exhausted" in d["reason"]

@@ -165,6 +165,9 @@ async def test_taskqueue_extend_lease_default_raises_not_implemented() -> None:
         async def nack(self, task_id, lease_token, *, error, retry_in) -> None:  # noqa: ANN001
             return None
 
+        async def defer(self, task_id, lease_token, *, until, reason) -> None:  # noqa: ANN001
+            return None
+
     q = _Queue()
     with pytest.raises(NotImplementedError):
         await q.extend_lease(uuid4(), uuid4(), _td(seconds=30))

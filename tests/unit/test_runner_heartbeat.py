@@ -137,6 +137,11 @@ class FakeQueue(TaskQueue):
              "error": error, "retry_in": retry_in}
         )
 
+    async def defer(self, task_id: object, lease_token: object, *,
+                    until, reason: str) -> None:
+        self.deferred = getattr(self, "deferred", [])
+        self.deferred.append({"task_id": task_id, "until": until, "reason": reason})
+
     async def extend_lease(self, task_id: object, lease_token: object,
                            by: timedelta) -> None:
         if self.acked:

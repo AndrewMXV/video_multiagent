@@ -116,6 +116,25 @@ class TaskQueue(ABC):
         a terminal failure costs exactly one attempt. Fencing-checked."""
         raise NotImplementedError
 
+    @abstractmethod
+    async def defer(
+        self,
+        task_id: UUID,
+        lease_token: UUID,
+        *,
+        until: datetime,
+        reason: str,
+    ) -> None:
+        """Park the task until ``until`` WITHOUT counting it as a failure.
+
+        Unlike ``nack``, this leaves ``attempt`` UNCHANGED and never
+        dead-letters: the task returns to PENDING with ``available_at = until``.
+        For deliberate "not now, come back later" waits (e.g. the daily API
+        quota reset), where a backoff-nack would exhaust ``max_retries`` and
+        burn the entity's idempotency key. Fencing-checked like ``nack``.
+        """
+        raise NotImplementedError
+
     async def extend_lease(self, task_id: UUID, lease_token: UUID, by: timedelta) -> None:
         """Extend a live lease. Optional capability; deferred by default."""
         raise NotImplementedError

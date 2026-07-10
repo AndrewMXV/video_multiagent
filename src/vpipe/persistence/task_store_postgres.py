@@ -7,7 +7,7 @@ dequeue disjoint tasks without blocking. Each claimed task gets its own fencing
 """
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
@@ -211,6 +211,27 @@ class PostgresTaskQueue(TaskQueue):
                     row.status = TaskStatus.PENDING
                     row.attempt = row.attempt + 1
                     row.available_at = now + retry_in
+
+    async def defer(
+        self, task_id: UUID, lease_token: UUID, *, until: datetime, reason: str,
+    ) -> None:
+        async with self._session_factory() as session:
+            async with session.begin():
+                row = await session.get(TaskORM, task_id, with_for_update=True)
+                if row is None or row.status != TaskStatus.LEASED or row.lease_token != lease_token:
+                    raise InvariantViolation(
+                        f"defer rejected: stale or missing lease for task {task_id}"
+                    )
+                # Park, NOT a failure: attempt untouched (see port/DeferTask docs).
+                row.status = TaskStatus.PENDING
+                row.lease_token = None
+                row.lease_expires_at = None
+                row.available_at = until
+                row.last_error = reason
+                _logger.info(
+                    "task.deferred", task_id=str(task_id), worker=row.worker,
+                    until=until.isoformat(), reason=reason,
+                )
 
     async def extend_lease(self, task_id: UUID, lease_token: UUID, by: timedelta) -> None:
         now = self._clock.now()
